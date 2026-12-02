@@ -18,7 +18,7 @@ TL;DR: Agents read, save and delete entries at once; the journal is the passive 
 
 ## What is recorded
 
-One row per agent action: `env_get` tool and `bb env-catalog get` (`issued`), `env_set` / `bb env-catalog set` (`saved`), `env_delete` / `bb env-catalog delete` (`deleted`). Columns: time, name, outcome, how (`tool` / `cli`), thread id and title, project id and name, the agent's optional `purpose`. A row is written in the background after the call returned, so a slow thread lookup never delays the value. An unknown name writes nothing.
+One row per agent action: `env_get` tool and `bb env-catalog get` (`issued`), `env_set` / `bb env-catalog set` (`saved`), `env_delete` / `bb env-catalog delete` (`deleted`); since 0.4.0 also the page lock: set, change and removal on the page or `bb env-catalog lock reset` (`lock-set` / `lock-changed` / `lock-removed` under the name `(page lock)`, never with the passcode; see [Page lock](page-lock.md)). Columns: time, name, outcome, how (`tool` / `cli` / `page`), thread id and title, project id and name, the agent's optional `purpose`. A row is written in the background after the call returned, so a slow thread lookup never delays the value. An unknown name writes nothing.
 
 Not recorded: the owner's page (`env_get_value`, `env_save`, ...) and another plugin's `env_get_value` call. Stock BB does not tell the plugin who is calling an RPC, so those cannot be told from each other.
 

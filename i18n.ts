@@ -109,6 +109,14 @@ const en = {
   lockPasswordRule: "Use {min} to {max} characters.",
   lockRemove: "Remove lock",
   lockRetry: "Too many wrong attempts. Try again in {s} s.",
+  lockNotSet: "No PIN or password is set.",
+  lockWrongPin: "Wrong PIN. Attempts left: {n}.",
+  lockWrongPassword: "Wrong password. Attempts left: {n}.",
+  lockWrongPinWait: "Wrong PIN. Too many wrong attempts: try again in {s} s.",
+  lockWrongPasswordWait: "Wrong password. Too many wrong attempts: try again in {s} s.",
+  journalLockSet: "page lock set",
+  journalLockChanged: "page lock changed",
+  journalLockRemoved: "page lock removed",
 };
 
 const ru: { [K in keyof typeof en]: string } = {
@@ -224,6 +232,14 @@ const ru: { [K in keyof typeof en]: string } = {
   lockPasswordRule: "Нужно от {min} до {max} символов.",
   lockRemove: "Убрать блокировку",
   lockRetry: "Слишком много неверных попыток. Повторите через {s} с.",
+  lockNotSet: "PIN или пароль не заданы.",
+  lockWrongPin: "Неверный PIN. Осталось попыток: {n}.",
+  lockWrongPassword: "Неверный пароль. Осталось попыток: {n}.",
+  lockWrongPinWait: "Неверный PIN. Слишком много неверных попыток, повторите через {s} с.",
+  lockWrongPasswordWait: "Неверный пароль. Слишком много неверных попыток, повторите через {s} с.",
+  journalLockSet: "блокировка страницы задана",
+  journalLockChanged: "блокировка страницы изменена",
+  journalLockRemoved: "блокировка страницы снята",
 };
 
 export type Locale = "en" | "ru";

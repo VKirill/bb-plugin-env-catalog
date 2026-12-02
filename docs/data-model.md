@@ -32,7 +32,7 @@ erDiagram
   }
 ```
 
-The table has one primary key and one secondary index on `service`; the code defines no foreign keys or related tables (`server.ts:202-221`).
+The table has one primary key and one secondary index on `service`; the code defines no foreign keys. The journal and page-lock tables below stand apart from it.
 
 ## Tables
 
@@ -53,7 +53,23 @@ Stores one credential per name. `saveVariable` performs `INSERT OR REPLACE`; it 
 
 ### `env_issuance_journal`
 
-Passive trace of agent reads, saves and deletes (never a value): time, name, outcome (`issued` / `saved` / `deleted`; 0.3.2 rows may also hold `denied` / `timeout` / `cancelled`), how (`tool` / `cli`), thread and project ids and names, the agent's optional purpose. See [Issuance Journal](features/issuance-journal.md). `env_grants` and `env_grant_requests` are left over from 0.3.2, empty and unused.
+Passive trace of agent reads, saves and deletes (never a value): time, name, outcome (`issued` / `saved` / `deleted`; 0.3.2 rows may also hold `denied` / `timeout` / `cancelled`; since 0.4.0 also `lock-set` / `lock-changed` / `lock-removed` under the name `(page lock)`, never with the passcode), how (`tool` / `cli` / `page`), thread and project ids and names, the agent's optional purpose. See [Issuance Journal](features/issuance-journal.md). `env_grants` and `env_grant_requests` are left over from 0.3.2, empty and unused.
+
+### `env_ui_lock` (0.4.0)
+
+At most one row (`id = 1`): the optional page PIN or password. Absent row = no lock. See [Page lock](features/page-lock.md).
+
+| Field | Key / nullability | Meaning |
+|---|---|---|
+| `id` | Primary key, `CHECK (id = 1)` | Single row. |
+| `kind` | Non-null | `pin` or `password`, the kind the passcode was set with. |
+| `hash` | Non-null | Base64 scrypt hash (N=2^15, r=8, p=1, 64 bytes) of the NFKC-normalized passcode. |
+| `salt` | Non-null | Base64 random 16-byte salt. |
+| `updated_at` | Non-null | ISO time of the last set or change. |
+
+### `env_ui_lock_attempts` (0.4.0)
+
+At most one row (`id = 1`): `failures` (wrong attempts since the last success) and `blocked_until` (epoch ms; `0` = not blocked). Kept in SQLite so a plugin reload or disable/enable does not reset the count. Unlock sessions are in memory only, so a reload locks every open page.
 
 ### Key and encrypted payload
 

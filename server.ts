@@ -21,7 +21,7 @@ import {
   type CredentialKind,
 } from "./kinds.js";
 import { JOURNAL_MIGRATIONS, createJournalStore, type JournalInput } from "./lib/journal.js";
-import { UI_LOCK_MIGRATIONS, createUiLock, parseLockConfig } from "./lib/ui-lock.js";
+import { PAGE_LOCK_JOURNAL_NAME, UI_LOCK_MIGRATIONS, createUiLock, parseLockConfig } from "./lib/ui-lock.js";
 
 export interface EnvRecord {
   name: string;
@@ -716,12 +716,15 @@ export default async function plugin(bb: BbPluginApi) {
       return { success: true };
     },
     lock_set: async ({ currentPasscode, passcode }) => {
+      const wasEnabled = uiLock.status(null).enabled;
       const token = await uiLock.setPasscode(currentPasscode, passcode);
+      recordAccess({ name: PAGE_LOCK_JOURNAL_NAME, outcome: wasEnabled ? "lock-changed" : "lock-set", via: "page" }, {});
       lockChanged();
       return { unlockToken: token };
     },
     lock_disable: async ({ passcode }) => {
       await uiLock.disable(passcode);
+      recordAccess({ name: PAGE_LOCK_JOURNAL_NAME, outcome: "lock-removed", via: "page" }, {});
       lockChanged();
       return { success: true };
     },
@@ -1418,7 +1421,10 @@ export default async function plugin(bb: BbPluginApi) {
           }
           if (action === "reset") {
             const removed = uiLock.reset();
-            if (removed) lockChanged();
+            if (removed) {
+              recordAccess({ name: PAGE_LOCK_JOURNAL_NAME, outcome: "lock-removed", via: "cli" }, who);
+              lockChanged();
+            }
             return reply(
               { success: true, removed },
               removed ? "Removed the PIN or password of the Env Catalog page." : "The Env Catalog page has no PIN or password.",

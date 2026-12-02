@@ -84,6 +84,43 @@ export const LOCK_LIMITS = {
   passwordLength: { min: 6, max: 128 },
 } as const;
 
+/**
+ * Why a passcode check failed. The server sends `lockFailureText` (English) as the error message;
+ * the page reads it back with `parseLockFailure` and shows it in the user's language.
+ */
+export type LockFailure =
+  | { code: "notSet" }
+  | { code: "wait"; s: number }
+  | { code: "wrong"; kind: LockKind; left: number }
+  | { code: "wrongWait"; kind: LockKind; s: number };
+
+const lockWord = (kind: LockKind) => (kind === "pin" ? "PIN" : "password");
+
+export function lockFailureText(failure: LockFailure): string {
+  switch (failure.code) {
+    case "notSet":
+      return "No PIN or password is set.";
+    case "wait":
+      return `Too many wrong attempts. Try again in ${failure.s} s.`;
+    case "wrong":
+      return `Wrong ${lockWord(failure.kind)}. ${failure.left} ${failure.left === 1 ? "attempt" : "attempts"} left.`;
+    case "wrongWait":
+      return `Wrong ${lockWord(failure.kind)}. Too many wrong attempts: try again in ${failure.s} s.`;
+  }
+}
+
+export function parseLockFailure(message: string): LockFailure | null {
+  if (message.includes(lockFailureText({ code: "notSet" }))) return { code: "notSet" };
+  const kindOf = (word: string): LockKind => (word === "PIN" ? "pin" : "password");
+  let m = /Wrong (PIN|password)\. Too many wrong attempts: try again in (\d+) s\./u.exec(message);
+  if (m) return { code: "wrongWait", kind: kindOf(m[1]), s: Number(m[2]) };
+  m = /Wrong (PIN|password)\. (\d+) attempts? left\./u.exec(message);
+  if (m) return { code: "wrong", kind: kindOf(m[1]), left: Number(m[2]) };
+  m = /Too many wrong attempts\. Try again in (\d+) s\./u.exec(message);
+  if (m) return { code: "wait", s: Number(m[1]) };
+  return null;
+}
+
 export type PasscodeProblem = "pinDigits" | "passwordLength";
 
 export function passcodeProblem(kind: LockKind, passcode: string): PasscodeProblem | null {

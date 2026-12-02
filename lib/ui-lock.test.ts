@@ -184,3 +184,38 @@ test("the attempt count and lockout survive a plugin reload", async () => {
   clock.t += 30_000;
   await assert.rejects(reloaded.unlock("0000"), /try again in 60 s/);
 });
+
+test("every lock failure the server sends is read back by the page, so it can be shown in Russian", async () => {
+  const { lockFailureText, parseLockFailure } = await import("../contracts.ts");
+  const failures = [
+    { code: "notSet" },
+    { code: "wait", s: 42 },
+    { code: "wrong", kind: "pin", left: 1 },
+    { code: "wrong", kind: "password", left: 3 },
+    { code: "wrongWait", kind: "pin", s: 60 },
+    { code: "wrongWait", kind: "password", s: 3600 },
+  ] as const;
+  for (const failure of failures) {
+    assert.deepEqual(parseLockFailure(lockFailureText(failure)), failure);
+  }
+  assert.equal(parseLockFailure(LOCKED_MESSAGE), null);
+  assert.equal(parseLockFailure("network down"), null);
+});
+
+test("wrong-passcode errors from the lock parse back to the right code and numbers", async () => {
+  const { parseLockFailure } = await import("../contracts.ts");
+  const { lock } = setup({ lockType: "pin", maxAttempts: 3 });
+  await lock.setPasscode(null, "4821");
+  const message = async () => {
+    try {
+      await lock.unlock("0000");
+    } catch (err) {
+      return (err as Error).message;
+    }
+    throw new Error("unlock should fail");
+  };
+  assert.deepEqual(parseLockFailure(await message()), { code: "wrong", kind: "pin", left: 2 });
+  assert.deepEqual(parseLockFailure(await message()), { code: "wrong", kind: "pin", left: 1 });
+  assert.equal(parseLockFailure(await message())?.code, "wrongWait");
+  assert.equal(parseLockFailure(await message())?.code, "wait");
+});

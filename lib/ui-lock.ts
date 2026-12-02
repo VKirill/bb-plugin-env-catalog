@@ -7,6 +7,7 @@ import {
   LOCK_KINDS,
   LOCK_LIMITS,
   LOCKED_MESSAGE,
+  lockFailureText,
   passcodeProblem,
   type LockKind,
 } from "../contracts.js";
@@ -33,6 +34,9 @@ const KEY_BYTES = 64;
 const SCRYPT_OPTIONS = { N: 2 ** 15, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
 
 export class UiLockError extends Error {}
+
+/** Name under which set, change and removal of the page lock appear in the issuance journal. */
+export const PAGE_LOCK_JOURNAL_NAME = "(page lock)";
 
 export interface LockConfig {
   /** Kind of the next passcode the owner sets. */
@@ -153,10 +157,10 @@ export function createUiLock(
   /** Throws on a wrong passcode; repeated failures block every check for a growing delay. */
   async function verifyNow(passcode: string): Promise<void> {
     const row = readRow();
-    if (!row) throw new UiLockError("No PIN or password is set.");
+    if (!row) throw new UiLockError(lockFailureText({ code: "notSet" }));
     const wait = retryAfterMs();
     if (wait > 0) {
-      throw new UiLockError(`Too many wrong attempts. Try again in ${Math.ceil(wait / 1000)} s.`);
+      throw new UiLockError(lockFailureText({ code: "wait", s: Math.ceil(wait / 1000) }));
     }
     const expected = Buffer.from(row.hash, "base64");
     const actual = await derive(passcode, Buffer.from(row.salt, "base64"));
@@ -166,14 +170,14 @@ export function createUiLock(
     }
     const failures = attempts().failures + 1;
     saveAttempts(failures, 0);
-    const what = row.kind === "pin" ? "PIN" : "password";
     const { maxAttempts, lockoutMs } = config();
     if (failures >= maxAttempts) {
       saveAttempts(failures, now() + Math.min(lockoutMs * 2 ** (failures - maxAttempts), MAX_DELAY_MS));
-      throw new UiLockError(`Wrong ${what}. Too many wrong attempts: try again in ${Math.ceil(retryAfterMs() / 1000)} s.`);
+      throw new UiLockError(
+        lockFailureText({ code: "wrongWait", kind: row.kind, s: Math.ceil(retryAfterMs() / 1000) }),
+      );
     }
-    const left = maxAttempts - failures;
-    throw new UiLockError(`Wrong ${what}. ${left} ${left === 1 ? "attempt" : "attempts"} left.`);
+    throw new UiLockError(lockFailureText({ code: "wrong", kind: row.kind, left: maxAttempts - failures }));
   }
 
   async function writePasscode(kind: LockKind, passcode: string): Promise<void> {

@@ -52,8 +52,12 @@ export const JOURNAL_MIGRATIONS: string[] = [
   `CREATE INDEX IF NOT EXISTS idx_env_journal_at ON env_issuance_journal(at);`,
 ];
 
-/** issued = a value was handed out; saved / deleted = an agent changed the catalog. */
-export type JournalOutcome = "issued" | "saved" | "deleted";
+/**
+ * issued = a value was handed out; saved / deleted = an agent changed the catalog;
+ * lock-set / lock-changed / lock-removed = the page PIN or password was set, changed or removed
+ * (never the passcode itself).
+ */
+export type JournalOutcome = "issued" | "saved" | "deleted" | "lock-set" | "lock-changed" | "lock-removed";
 
 export interface JournalEntry {
   id: number;
@@ -61,7 +65,7 @@ export interface JournalEntry {
   name: string;
   /** Older rows (0.3.2) may also carry denied / timeout / cancelled. */
   outcome: string;
-  /** tool | cli */
+  /** tool | cli | page */
   via: string | null;
   threadId: string | null;
   threadTitle: string | null;

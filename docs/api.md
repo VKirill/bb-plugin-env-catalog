@@ -59,22 +59,38 @@ The contract assigns a Zod input and output shape to each RPC name. Optional fil
 | `env_export` | `format` must be `env` or `json`. | Returns serialized content. If AES-GCM decryption throws, `exportAll` and the RPC handler do not catch the exception (`server.ts:184-196`, `server.ts:366-405`, `server.ts:590-592`). |
 | `env_import` | Requires content and format `env` or `json`; `overwrite` defaults to `true`. | Returns imported count. Invalid JSON throws an invalid-format error; unsupported or invalid rows are skipped according to the import path (`server.ts:112-120`, `server.ts:408-491`, `server.ts:593-595`). |
 
+Every page RPC above (and `journal_list`) takes an optional `unlockToken`. While no PIN is set it is ignored. With a PIN set, a call whose `experimental_caller.kind` is not `plugin` and that carries no live token fails with the locked message; see [Page lock](features/page-lock.md).
+
 Zod rejects payloads that do not match an operation's declared shape. Errors raised by a handler, such as a missing record in `env_get_value`, are returned as RPC failures (`server.ts:56-128`, `server.ts:566-599`).
 
 ### RPC operations
 
 | Method | Path / operation | Caller | Purpose | Auth |
 |---|---|---|---|---|
-| `env_list` | RPC `env_list` | Plugin UI | Search by query and optional kind; returns masked summaries. | BB RPC host context; no plugin-specific user check in handler (`server.ts:56-65`, `server.ts:562-565`). |
-| `env_get_value` | RPC `env_get_value` | Plugin UI | Return full record for reveal or edit. | BB RPC host context; no plugin-specific user check in handler (`server.ts:66-80`, `server.ts:566-580`). |
-| `env_save` | RPC `env_save` | Plugin UI | Create or replace a record. | BB RPC host context; no plugin-specific user check in handler (`server.ts:81-95`, `server.ts:582-585`). |
-| `env_delete` | RPC `env_delete` | Plugin UI | Delete by name. | BB RPC host context; no plugin-specific user check in handler (`server.ts:96-103`, `server.ts:586-589`). |
-| `env_export` | RPC `env_export` | Plugin UI | Export all rows as `env` or `json`. | BB RPC host context; no plugin-specific user check in handler (`server.ts:104-111`, `server.ts:590-592`). |
-| `env_import` | RPC `env_import` | Plugin UI | Import `env` or `json` content; overwrite defaults to true. | BB RPC host context; no plugin-specific user check in handler (`server.ts:112-120`, `server.ts:593-595`). |
+| `env_list` | RPC `env_list` | Plugin UI | Search by query and optional kind; returns masked summaries. | Page lock gate: with a PIN set, needs `unlockToken` unless the host marks the caller `plugin` (`server.ts:56-65`, `server.ts:562-565`). |
+| `env_get_value` | RPC `env_get_value` | Plugin UI | Return full record for reveal or edit. | Page lock gate: with a PIN set, needs `unlockToken` unless the host marks the caller `plugin` (`server.ts:66-80`, `server.ts:566-580`). |
+| `env_save` | RPC `env_save` | Plugin UI | Create or replace a record. | Page lock gate: with a PIN set, needs `unlockToken` unless the host marks the caller `plugin` (`server.ts:81-95`, `server.ts:582-585`). |
+| `env_delete` | RPC `env_delete` | Plugin UI | Delete by name. | Page lock gate: with a PIN set, needs `unlockToken` unless the host marks the caller `plugin` (`server.ts:96-103`, `server.ts:586-589`). |
+| `env_export` | RPC `env_export` | Plugin UI | Export all rows as `env` or `json`. | Page lock gate: with a PIN set, needs `unlockToken` unless the host marks the caller `plugin` (`server.ts:104-111`, `server.ts:590-592`). |
+| `env_import` | RPC `env_import` | Plugin UI | Import `env` or `json` content; overwrite defaults to true. | Page lock gate: with a PIN set, needs `unlockToken` unless the host marks the caller `plugin` (`server.ts:112-120`, `server.ts:593-595`). |
+
+### Page lock RPC
+
+Used only by the page; see [Page lock](features/page-lock.md). None of them is gated by the unlock token: they take the passcode instead.
+
+| Method | Input | Output | Behavior |
+|---|---|---|---|
+| `lock_status` | `{unlockToken?}` | `{enabled, unlocked, retryAfterMs, kind, newKind, autoLockMs}` | A live token also moves its idle expiry forward (the page's keepalive). |
+| `lock_unlock` | `{passcode}` | `{unlockToken}` | Wrong passcodes count toward `maxAttempts`, then a growing lockout. |
+| `lock_lock` | `{unlockToken?}` | `{success}` | Ends that session. |
+| `lock_set` | `{currentPasscode, passcode}` | `{unlockToken}` | Sets the first passcode, or changes it (needs the current one; ends every other session). Journalled as `lock-set` / `lock-changed`. |
+| `lock_disable` | `{passcode}` | `{success}` | Removes the lock. Journalled as `lock-removed`. |
+
+Error messages of a failed check come from `lockFailureText` in `contracts.ts`; the page parses them with `parseLockFailure` and shows them in its language.
 
 ### Journal RPC
 
-`journal_list {limit?, name?}`: see [Issuance Journal](features/issuance-journal.md). The `env_get` tool takes an optional `purpose` that is written to the journal; `bb env-catalog get` takes `--purpose <text>`. Every RPC, tool and CLI command works for any caller, an agent session included; the plugin does not depend on any caller mark and behaves the same on stock BB and on a VK core.
+`journal_list {limit?, name?}`: see [Issuance Journal](features/issuance-journal.md). The `env_get` tool takes an optional `purpose` that is written to the journal; `bb env-catalog get` takes `--purpose <text>`. Tools and CLI commands work for any caller, an agent session included. RPCs do too while no page PIN is set; with a PIN set, page RPCs need an unlock token unless the host marks the caller as another plugin (`experimental_caller.kind === "plugin"`, passed since SDK 0.5.24). The plugin does not depend on any VK-only caller mark.
 
 ### Agent tools
 
@@ -96,6 +112,7 @@ Zod rejects payloads that do not match an operation's declared shape. Errors rai
 | `request` | `bb env-catalog request <NAME...>` | BB CLI user in active or selected thread | Ask for credentials using the BB form. | BB CLI registration; requires thread context (`server.ts:1067-1071`, `server.ts:1192-1231`). |
 | `delete` | `bb env-catalog delete <NAME>` | BB CLI user or script | Remove a record. | BB CLI registration; no plugin-specific user check (`server.ts:1073-1075`, `server.ts:1234-1240`). |
 | `export` | `bb env-catalog export` | BB CLI user or script | Write `env` or JSON content to stdout. | BB CLI registration; no plugin-specific user check (`server.ts:1078-1080`, `server.ts:1242-1249`). |
+| `lock` | `bb env-catalog lock status\|reset` | BB CLI user or script | Show whether the page has a PIN, or remove a forgotten one. `reset` is journalled as `lock-removed` via `cli`. | BB CLI registration; no passcode needed (the CLI can already export every entry). |
 
 ## Business rules
 

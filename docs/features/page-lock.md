@@ -53,7 +53,7 @@ Run this command on a machine that is enrolled in the BB server:
 bb env-catalog lock reset
 ```
 
-`bb env-catalog lock status` shows if a PIN is set. The CLI can already read and export every entry, so a reset from the CLI does not decrease the protection.
+`bb env-catalog lock status` shows if a PIN is set. The CLI can already read and export every entry, so a reset from the CLI does not decrease the protection. The reset is written to the issuance journal (`lock-removed`, via `cli`, with the thread of the shell if any), so a silent reset by an agent still leaves a trace.
 
 ## What the lock protects
 
@@ -72,6 +72,9 @@ Thus a person who can start a BB thread can still ask an agent for a value. The 
 - `lib/ui-lock.ts` keeps one row in `env_ui_lock`: the kind (`pin` or `password`), a scrypt hash (N=2^15, r=8, p=1, 64 bytes) and a random 16-byte salt. The passcode is not stored. The comparison uses `timingSafeEqual`.
 - `lock_unlock` returns a random 32-byte token. The server keeps tokens in memory with an idle expiry of `autoLockMinutes`. Each gated call and each `lock_status` call with a live token moves the expiry forward.
 - After `maxAttempts` wrong attempts, each check is blocked for `lockoutMinutes`. The delay doubles after each further wrong attempt, to a maximum of 60 minutes. A correct passcode sets the count to zero. Checks run one at a time, so parallel guesses cannot pass the limit. The count and the lockout end are in the database (`env_ui_lock_attempts`), so a plugin reload or a disable and enable does not reset them.
+- Setting, changing and removing the lock are journalled under the name `(page lock)` as `lock-set`, `lock-changed` and `lock-removed` (via `page` or `cli`). The passcode never enters the journal.
+- Failure messages come from `lockFailureText` in `contracts.ts` (English); the page reads them back with `parseLockFailure` and shows them in the page language.
+- The page sends a keepalive on user input at most every `min(60 s, autoLockMinutes / 2)`, so an active user is not locked out by the server session even at `autoLockMinutes = 1`.
 - `lock_set` and `lock_disable` end every session and publish `env-catalog:lock-changed`. A settings change publishes it too, so open pages read the new timing. `lock_set` returns a new token for the page that made the change.
 
 ## RPC
@@ -86,5 +89,6 @@ Thus a person who can start a BB thread can still ask an agent for a value. The 
 
 ## Tests
 
-- `lib/ui-lock.test.ts`: hash storage, sessions, idle expiry, keepalive, attempt limit, parallel guesses, PIN digits, settings and their clamping, change, remove, reset.
+- `lib/ui-lock.test.ts`: hash storage, sessions, idle expiry, keepalive, attempt limit, parallel guesses, PIN digits, settings and their clamping, change, remove, reset, failure messages that the page parses back.
+- `lib/server-access.test.ts` also checks that set, change, remove and CLI reset land in the journal without the passcode.
 - `lib/server-access.test.ts`: page RPCs are refused without a token and with a false token; agents, the CLI and plugin callers still read; `bb env-catalog lock status|reset`.

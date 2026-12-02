@@ -181,3 +181,19 @@ test("bb env-catalog lock reset removes a forgotten PIN; status reports it", asy
   assert.equal((await h.call("env_list", {})).variables.length, 1);
   assert.equal((await h.cli().run(["lock", "nope"], {})).exitCode, 1);
 });
+
+test("setting, changing and removing the page lock is journalled, never with the passcode", async () => {
+  const h = await boot();
+  const { unlockToken } = await h.call("lock_set", { currentPasscode: null, passcode: "4821" });
+  await h.call("lock_set", { currentPasscode: "4821", passcode: "735190" });
+  await h.call("lock_disable", { passcode: "735190" });
+  await h.call("lock_set", { currentPasscode: null, passcode: "112233" });
+  await h.cli().run(["lock", "reset"], { threadId: "thr_shell" });
+  await h.tick();
+  assert.ok(unlockToken);
+  const { entries } = await h.call("journal_list", { name: "(page lock)" });
+  const seen = entries.map((e: any) => `${e.outcome}/${e.via}`).reverse();
+  assert.deepEqual(seen, ["lock-set/page", "lock-changed/page", "lock-removed/page", "lock-set/page", "lock-removed/cli"]);
+  assert.equal(entries[0].threadId, "thr_shell");
+  assert.doesNotMatch(JSON.stringify(entries), /4821|735190|112233/);
+});

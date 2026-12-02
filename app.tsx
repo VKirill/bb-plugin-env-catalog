@@ -12,12 +12,13 @@ import {
   ENV_REQUEST_RENDERER_ID,
   LOCK_LIMITS,
   LOCKED_MESSAGE,
+  parseLockFailure,
   passcodeProblem,
   type LockKind,
   envRequestPayloadSchema,
   envRequestResponseSchema,
 } from "./contracts.js";
-import { t } from "./i18n";
+import { t, type I18nKey } from "./i18n";
 import {
   CREDENTIAL_KINDS,
   MAX_SECRET_BYTES,
@@ -372,6 +373,23 @@ function errorText(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
 }
 
+/** A failed PIN check, in the page's language; other errors as the server sent them. */
+function lockErrorText(cause: unknown): string {
+  const message = errorText(cause);
+  const failure = parseLockFailure(message);
+  if (!failure) return message;
+  switch (failure.code) {
+    case "notSet":
+      return t("lockNotSet");
+    case "wait":
+      return t("lockRetry", { s: failure.s });
+    case "wrong":
+      return t(failure.kind === "pin" ? "lockWrongPin" : "lockWrongPassword", { n: failure.left });
+    case "wrongWait":
+      return t(failure.kind === "pin" ? "lockWrongPinWait" : "lockWrongPasswordWait", { s: failure.s });
+  }
+}
+
 interface LockSession {
   /** Sent with every page RPC; null while no PIN is set. */
   token: string | null;
@@ -443,7 +461,7 @@ function LockScreen({
       const { unlockToken } = await rpc.call("lock_unlock", { passcode });
       onUnlocked(unlockToken);
     } catch (cause) {
-      setError(errorText(cause));
+      setError(lockErrorText(cause));
       setPasscode("");
     } finally {
       setBusy(false);
@@ -510,7 +528,7 @@ function LockSettingsDialog({ open, onOpenChange }: { open: boolean; onOpenChang
       await action();
       onOpenChange(false);
     } catch (cause) {
-      setError(errorText(cause));
+      setError(lockErrorText(cause));
     } finally {
       setBusy(false);
     }
@@ -657,7 +675,8 @@ function EnvCatalogNavPage() {
     if (!token) return;
     clearTimeout(idleTimer.current);
     idleTimer.current = setTimeout(relock, autoLockMs.current);
-    if (Date.now() - lastPing.current < 60_000) return;
+    // The server session lives autoLockMs from the last call, so ping well within it.
+    if (Date.now() - lastPing.current < Math.min(60_000, autoLockMs.current / 2)) return;
     lastPing.current = Date.now();
     void rpc.call("lock_status", { unlockToken: token }).catch(noop);
   }, [rpc, relock]);
@@ -1267,13 +1286,16 @@ function EnvCatalogPage() {
   );
 }
 
-const OUTCOME_LABEL: Record<string, "journalIssued" | "journalSaved" | "journalDeleted" | "journalDenied" | "journalTimeout" | "journalCancelled"> = {
+const OUTCOME_LABEL: Record<string, I18nKey> = {
   issued: "journalIssued",
   saved: "journalSaved",
   deleted: "journalDeleted",
   denied: "journalDenied",
   timeout: "journalTimeout",
   cancelled: "journalCancelled",
+  "lock-set": "journalLockSet",
+  "lock-changed": "journalLockChanged",
+  "lock-removed": "journalLockRemoved",
 };
 
 // «Журнал выдачи»: who read, saved or deleted what, from which thread and when. Never the value.

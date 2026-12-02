@@ -14,7 +14,7 @@ sources:
 
 # Env Catalog Consumers
 
-TL;DR: Since 0.3.3 every consumer reads the same way, with no grant and no caller check: the `env_get` tool, `bb env-catalog get NAME --raw`, or the plugin RPC `env_get_value`. This inventory (taken 2026-10-08 for 0.3.2, grep over `~/.agents/skills`, `~/.bb/skills`, the plugins under `BB-сервис/plugins`, `~/.agents` hooks and bin, LaunchAgents) is kept so a future restriction starts from the list of who depends on the catalog (owner rule: never close a path without checking who uses it). No BB automation or launchd job mentions Env Catalog.
+TL;DR: Since 0.3.3 every consumer reads the same way, with no grant and no caller check: the `env_get` tool, `bb env-catalog get NAME --raw`, or the plugin RPC `env_get_value`. Since 0.4.0 an optional page PIN gates page RPCs only for callers the host does not mark as `plugin`: `bb.sdk.plugins.callRpc` consumers keep working on hosts with SDK 0.5.24 or later, while a client call such as `bb plugin rpc call env-catalog env_get_value` is refused while a PIN is set (use `bb env-catalog get --raw` instead). This inventory (taken 2026-10-08 for 0.3.2, grep over `~/.agents/skills`, `~/.bb/skills`, the plugins under `BB-сервис/plugins`, `~/.agents` hooks and bin, LaunchAgents) is kept so a future restriction starts from the list of who depends on the catalog (owner rule: never close a path without checking who uses it). No BB automation or launchd job mentions Env Catalog.
 
 | Consumer | Names | How it gets them |
 | --- | --- | --- |

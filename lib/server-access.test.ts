@@ -69,7 +69,7 @@ async function boot(
   await call("env_save", { name: "VASTAI_API_KEY", value: "sekret-value-1" });
   const tick = () => new Promise((r) => setTimeout(r, 20));
   const agentCtx = (threadId = "thr_a") => ({ threadId, projectId: "proj_1", signal: new AbortController().signal });
-  return { call, tools, registered, cli: () => cli!, forms, tick, agentCtx, instructions: () => instructions, handlers, logs, dataDir, db };
+  return { call, tools, registered, cli: () => cli!, forms, tick, agentCtx, instructions: () => instructions, handlers, logs, dataDir, db, bb };
 }
 
 const parse = (s: string) => JSON.parse(s);
@@ -330,4 +330,71 @@ test("env_request reports a credential as saved only after its catalog write suc
   assert.deepEqual(out.saved, ["REQ_OK"]);
   assert.match(out.message, /Saved and encrypted in Env Catalog: REQ_OK/);
   assert.equal((await h.call("env_get_value", { name: "REQ_OK" })).value, "ok-secret-1");
+});
+
+// A response that names anything the request did not ask for is rejected whole, before any write.
+// `VASTAI_API_KEY` is saved by boot() with "sekret-value-1" and must survive the attempt.
+for (const [format, answer] of [
+  [
+    "entries",
+    {
+      entries: [
+        { name: "REQ_ASKED", kind: "secret", value: "asked-secret-1" },
+        { name: "VASTAI_API_KEY", kind: "secret", value: "overwrite-attempt-1" },
+      ],
+    },
+  ],
+  ["values", { values: { REQ_ASKED: "asked-secret-1", VASTAI_API_KEY: "overwrite-attempt-1" } }],
+] as const) {
+  test(`env_request rejects a response with an unrequested name in ${format}: nothing saved, old value kept`, async () => {
+    const h = await boot({ formAnswer: submitted(answer) });
+    const out = parse(await h.tools.get("env_request")!({ name: "REQ_ASKED" }, h.agentCtx()));
+    assert.equal(out.success, false);
+    assert.equal(out.rejected, true);
+    assert.deepEqual(out.saved, []);
+    assert.match(out.message, /rejected\. Nothing was saved/);
+    assert.doesNotMatch(JSON.stringify(out), /asked-secret|overwrite-attempt/);
+    assert.equal((await h.call("env_get_value", { name: "VASTAI_API_KEY" })).value, "sekret-value-1");
+    await assert.rejects(h.call("env_get_value", { name: "REQ_ASKED" }));
+
+    // The timeline row comes from the same check: rejected, no names listed.
+    const described = await (h.forms[0] as any).describeSubmission(answer);
+    assert.match(described.title, /rejected/);
+    assert.deepEqual(described.payload.names, []);
+    assert.equal(described.payload.rejected, true);
+    assert.doesNotMatch(JSON.stringify(described), /VASTAI_API_KEY|REQ_ASKED|asked-secret|overwrite-attempt/);
+
+    const logged = [...h.logs.info, ...h.logs.warn, ...h.logs.error].join("\n");
+    assert.match(logged, /rejected secret-request response with 1 unrequested name/);
+    assert.doesNotMatch(logged, /asked-secret|overwrite-attempt/);
+
+    // The CLI request path rejects the same response the same way.
+    const res = await h.cli().run(["request", "REQ_ASKED", "--thread", "thr_cli"], { threadId: "thr_cli", signal: new AbortController().signal });
+    assert.notEqual(res.exitCode, 0);
+    assert.doesNotMatch(`${res.stdout ?? ""}`, /Saved/);
+    assert.equal((await h.call("env_get_value", { name: "VASTAI_API_KEY" })).value, "sekret-value-1");
+    await assert.rejects(h.call("env_get_value", { name: "REQ_ASKED" }));
+  });
+}
+
+test("env_request reports a stored credential as saved even when the change notification fails", async () => {
+  const h = await boot({
+    formAnswer: submitted({
+      entries: [
+        { name: "REQ_NOTIFY_A", kind: "secret", value: "notify-secret-a" },
+        { name: "REQ_NOTIFY_B", kind: "secret", value: "notify-secret-b" },
+      ],
+    }),
+  });
+  h.bb.realtime.publish = () => {
+    throw new Error("realtime is down");
+  };
+  const out = parse(await h.tools.get("env_request")!({ names: ["REQ_NOTIFY_A", "REQ_NOTIFY_B"] }, h.agentCtx()));
+  assert.equal(out.success, true);
+  assert.deepEqual(out.saved, ["REQ_NOTIFY_A", "REQ_NOTIFY_B"]);
+  assert.equal(out.failed, undefined);
+  assert.equal((await h.call("env_get_value", { name: "REQ_NOTIFY_A" })).value, "notify-secret-a");
+  assert.equal((await h.call("env_get_value", { name: "REQ_NOTIFY_B" })).value, "notify-secret-b");
+  assert.match(h.logs.warn.join("\n"), /saved 'REQ_NOTIFY_A' but the change notification failed/);
+  assert.doesNotMatch([...h.logs.info, ...h.logs.warn, ...h.logs.error].join("\n"), /notify-secret/);
 });

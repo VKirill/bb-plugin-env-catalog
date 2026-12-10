@@ -50,19 +50,29 @@ function validateKey(buf: Buffer, keyPath: string, log?: MasterKeyLogger): Buffe
   );
 }
 
-/** Write `key` to a private temp file beside `keyPath` and flush it to disk. Returns the temp path. */
-function writeTempKey(keyPath: string, key: Buffer): string {
+/**
+ * Write `key` to a private temp file beside `keyPath` and flush it to disk. Returns the temp path.
+ * If anything fails after the file was created, the file (which may already hold key bytes) is
+ * removed here, because the caller never receives its path.
+ */
+function writeTempKey(keyPath: string, key: Buffer, log?: MasterKeyLogger): string {
   const tempPath = join(
     dirname(keyPath),
     `.${basename(keyPath)}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`,
   );
   const fd = openSync(tempPath, "wx", 0o600);
   try {
-    let offset = 0;
-    while (offset < key.length) offset += writeSync(fd, key, offset, key.length - offset);
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
+    try {
+      let offset = 0;
+      while (offset < key.length) offset += writeSync(fd, key, offset, key.length - offset);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  } catch (err) {
+    log?.error?.(`[master-key] Failed to write temporary key file ${tempPath}: ${errorCode(err)}`);
+    removeTempKey(tempPath, log);
+    throw err;
   }
   return tempPath;
 }
@@ -103,7 +113,7 @@ export function loadOrCreateMasterKey(keyPath: string, log?: MasterKeyLogger): B
     let tempPath: string | undefined;
     try {
       mkdirSync(dirname(keyPath), { recursive: true });
-      tempPath = writeTempKey(keyPath, created);
+      tempPath = writeTempKey(keyPath, created, log);
       linkSync(tempPath, keyPath);
     } catch (writeErr) {
       if (!isErrno(writeErr, "EEXIST")) {

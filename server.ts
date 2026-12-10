@@ -28,6 +28,7 @@ import {
 import { JOURNAL_MIGRATIONS, createJournalStore, type JournalInput } from "./lib/journal.js";
 import { PAGE_LOCK_JOURNAL_NAME, UI_LOCK_MIGRATIONS, createUiLock, parseLockConfig } from "./lib/ui-lock.js";
 import { loadOrCreateMasterKey } from "./src/modules/catalog/index.js";
+import { checkRequestSubmission } from "./src/modules/requests/index.js";
 
 export interface EnvRecord {
   name: string;
@@ -413,7 +414,7 @@ export default async function plugin(bb: BbPluginApi) {
     };
   }
 
-  async function saveVariable(params: {
+  type SaveVariableParams = {
     name: string;
     kind?: CredentialKind | null;
     value?: string | null;
@@ -421,7 +422,10 @@ export default async function plugin(bb: BbPluginApi) {
     description?: string | null;
     service?: string | null;
     tags?: string[] | null;
-  }): Promise<void> {
+  };
+
+  /** Encrypt and upsert one row. No realtime notification: callers decide how to notify. */
+  function writeVariableRow(params: SaveVariableParams): { name: string; kind: CredentialKind } {
     const now = new Date().toISOString();
     const cleanName = params.name.trim();
     const kind = parseKind(params.kind ?? "secret");
@@ -453,8 +457,12 @@ export default async function plugin(bb: BbPluginApi) {
       createdAt,
       now
     );
+    return { name: cleanName, kind };
+  }
 
-    bb.realtime.publish(ENV_CATALOG_CHANGED, { name: cleanName, action: "save", kind });
+  async function saveVariable(params: SaveVariableParams): Promise<void> {
+    const { name, kind } = writeVariableRow(params);
+    bb.realtime.publish(ENV_CATALOG_CHANGED, { name, action: "save", kind });
   }
 
   async function deleteVariable(name: string): Promise<boolean> {
@@ -966,27 +974,26 @@ export default async function plugin(bb: BbPluginApi) {
               return {
                 title: "Env Catalog form submitted",
                 detail: "The form response could not be read. Values are not shown.",
-                payload: { names: [], kinds: {} },
+                payload: { names: [], kinds: {}, rejected: false },
               };
             }
-            // List only names this request asked for, with the kind the form actually sent.
-            const byName = new Map(options.fields.map((f) => [f.name, f]));
-            const names: Array<{ name: string; kind: string }> = [];
-            const submitted = parsed.data;
-            if (submitted.entries && submitted.entries.length > 0) {
-              for (const entry of submitted.entries) {
-                if (byName.has(entry.name)) names.push({ name: entry.name, kind: entry.kind });
-              }
-            } else if (submitted.values) {
-              for (const name of Object.keys(submitted.values)) {
-                if (byName.has(name)) names.push({ name, kind: "secret" });
-              }
+            // Same check as persistRequestPayload: an unrequested name rejects the whole response,
+            // so the row never shows less than what the catalog would store.
+            const check = checkRequestSubmission(parsed.data, options.fields.map((f) => f.name));
+            if (!check.ok) {
+              return {
+                title: "Env Catalog form rejected",
+                detail:
+                  "The response named a credential this request did not ask for. Nothing from it will be stored. Values are not shown.",
+                payload: { names: [], kinds: {}, rejected: true },
+              };
             }
+            const names = check.names;
             if (names.length === 0) {
               return {
                 title: "Env Catalog form submitted empty",
                 detail: "No requested credentials were filled in. Values are not shown.",
-                payload: { names: [], kinds: {} },
+                payload: { names: [], kinds: {}, rejected: false },
               };
             }
             const label = names.map((n) => `${n.name} (${n.kind})`).join(", ");
@@ -996,7 +1003,7 @@ export default async function plugin(bb: BbPluginApi) {
                   ? `Submitted ${names[0].name} to Env Catalog`
                   : `Submitted ${names.length} credentials to Env Catalog`,
               detail: `Form submitted with: ${label}. Values are not shown.`,
-              payload: { names: names.map((n) => n.name), kinds: Object.fromEntries(names.map((n) => [n.name, n.kind])) },
+              payload: { names: names.map((n) => n.name), kinds: Object.fromEntries(names.map((n) => [n.name, n.kind])), rejected: false },
             };
           } catch (err) {
             bb.log.warn(
@@ -1033,13 +1040,30 @@ export default async function plugin(bb: BbPluginApi) {
     return { outcome: "submitted", payload: parsed.data };
   }
 
+  type PersistResult = {
+    saved: string[];
+    failed: { name: string; error: string } | null;
+    /** Set when the response named something the request did not ask for; nothing was written. */
+    rejected: { unrequested: number } | null;
+  };
+
   async function persistRequestPayload(
     payload: import("./contracts.js").EnvRequestResponse,
     fields: Array<{ name: string; kind?: CredentialKind | null; description?: string | null; service?: string | null }>,
-  ): Promise<{ saved: string[]; failed: { name: string; error: string } | null }> {
+  ): Promise<PersistResult> {
+    // Check every submitted name before the first write, with the same function the timeline
+    // row uses. One unrequested name rejects the whole response and nothing is written.
+    const check = checkRequestSubmission(payload, fields.map((f) => f.name));
+    if (!check.ok) {
+      bb.log.warn(
+        `Env Catalog: rejected secret-request response with ${check.unrequested.length} unrequested name(s); nothing written (values never logged)`,
+      );
+      return { saved: [], failed: null, rejected: { unrequested: check.unrequested.length } };
+    }
+
     // A name is reported as saved only after its catalog write succeeded; the first failed
     // write stops the batch, and the names after it are neither written nor reported.
-    const writes: Array<Parameters<typeof saveVariable>[0]> = [];
+    const writes: SaveVariableParams[] = [];
     if (payload.entries && payload.entries.length > 0) {
       for (const entry of payload.entries) {
         const fieldMeta = fields.find((f) => f.name === entry.name);
@@ -1066,28 +1090,44 @@ export default async function plugin(bb: BbPluginApi) {
     }
     const saved: string[] = [];
     for (const write of writes) {
+      let written: { name: string; kind: CredentialKind };
       try {
-        await saveVariable(write);
+        written = writeVariableRow(write);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         bb.log.warn(
           `Env Catalog: catalog write failed for requested '${write.name}' after ${saved.length} saved (values never logged): ${message}`,
         );
-        return { saved, failed: { name: write.name, error: message } };
+        return { saved, failed: { name: write.name, error: message }, rejected: null };
       }
-      saved.push(write.name);
+      // The row is stored, so it counts as saved whatever happens to the notification below.
+      saved.push(written.name);
+      try {
+        bb.realtime.publish(ENV_CATALOG_CHANGED, { name: written.name, action: "save", kind: written.kind });
+      } catch (err) {
+        bb.log.warn(
+          `Env Catalog: saved '${written.name}' but the change notification failed; open pages show it after a reload: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
     }
     bb.log.info(
       `Env Catalog: saved ${saved.length} requested credential(s) after catalog write: ${saved.join(", ") || "(none)"}`,
     );
-    return { saved, failed: null };
+    return { saved, failed: null, rejected: null };
   }
 
   /** Agent/CLI text for a finished request; "saved" only for names whose write succeeded. */
-  function describePersistResult(result: { saved: string[]; failed: { name: string; error: string } | null }): {
+  function describePersistResult(result: PersistResult): {
     success: boolean;
     message: string;
   } {
+    if (result.rejected) {
+      return {
+        success: false,
+        message:
+          "The form response named a credential this request did not ask for, so the whole response was rejected. Nothing was saved.",
+      };
+    }
     const savedPart =
       result.saved.length > 0 ? `Saved and encrypted in Env Catalog: ${result.saved.join(", ")}.` : "Nothing was saved.";
     if (result.failed) {
@@ -1202,6 +1242,7 @@ export default async function plugin(bb: BbPluginApi) {
         success: outcome.success,
         saved: persisted.saved,
         ...(persisted.failed ? { failed: persisted.failed.name, error: persisted.failed.error } : {}),
+        ...(persisted.rejected ? { rejected: true } : {}),
         message: outcome.message,
       });
     },

@@ -33,7 +33,8 @@ The renderer uses the shared translated labels; locale selection is described in
 3. BB renders `EnvCatalogRequestInteraction`; the UI checks the payload, initializes one form per field, and shows a dismiss action for invalid input (`app.tsx:894-928`).
 4. On submit, secret values must be non-empty and within the byte limit; structured access is assembled from the selected kind's fields and checked with `envRequestResponseSchema` (`app.tsx:930-977`, `contracts.ts:29-66`).
 5. The UI calls BB `submit`; the server validates the response and saves entries through `saveVariable` (`app.tsx:978-1008`, `server.ts:831-859`).
-6. The caller receives saved names. Cancellation returns a cancelled result and bypasses persistence (`server.ts:942-959`, `server.ts:1222-1231`).
+6. The caller receives saved names: only names whose catalog write succeeded. An empty response (`{}`) returns `success: false` with `saved: []`; the first failed write stops the batch and returns `success: false`, `failed`, and `error` (the CLI exits with code 1). Cancellation returns a cancelled result and bypasses persistence (`server.ts`: `persistRequestPayload`, `describePersistResult`).
+7. The thread timeline row comes from `describeSubmission`, which runs before the catalog write. It therefore says "Submitted", never "Saved", and lists only requested names with their kinds (no values). An empty, unreadable, or unrequested response lists no names.
 
 ### Request modes
 

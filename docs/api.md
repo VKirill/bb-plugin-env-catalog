@@ -32,7 +32,7 @@ This page catalogs the plugin's callable interfaces. The source registers BB RPC
 ### Plugin initialization (`plugin`)
 
 1. BB calls the default-exported async `plugin` function. It logs startup, chooses `bb.server.experimental_dataDir` when set or falls back to `$HOME/.bb` (using `~/.bb` when `HOME` is unset), then creates the `plugins/env-catalog` directory recursively (`server.ts:152-160`).
-2. It loads `master.key` through the fail-closed guard (`src/modules/catalog/server/repositories/master-key.ts`). Exactly 32 bytes are reused unchanged. An absent file is created with 32 random bytes and mode `0600` (flag `wx`, so a concurrent startup re-reads instead of overwriting). An existing file of any other length stops startup with `MasterKeyError` and is left untouched; so do unreadable paths (for example a directory) other than `ENOENT`.
+2. It loads `master.key` through the fail-closed guard (`src/modules/catalog/server/repositories/master-key.ts`). Exactly 32 bytes are reused unchanged. An absent file is created atomically: 32 random bytes are written and fsynced to a temporary file with mode `0600`, then published with a hard link that fails if `master.key` already exists. A concurrent startup therefore never sees a partial key and re-reads the winner instead of overwriting it. An existing file of any other length stops startup with `MasterKeyError` and is left untouched; so do unreadable paths (for example a directory) other than `ENOENT`.
 3. The nested `encrypt` function stores AES-256-GCM output as base64 IV, authentication tag, and ciphertext separated by colons. `decrypt` returns values unchanged when they do not have three colon-separated parts; otherwise it decrypts with the loaded key (`server.ts:175-196`).
 4. The server obtains BB's plugin database and migrates the `env_variables` table plus the `service` index (`server.ts:199-212`).
 5. It inspects the table columns and adds `kind TEXT NOT NULL DEFAULT 'secret'` only when that column is missing (`server.ts:214-221`).
@@ -41,7 +41,7 @@ This page catalogs the plugin's callable interfaces. The source registers BB RPC
 |---|---|---|---|
 | Data directory | BB supplies `experimental_dataDir`, or it is absent. | Uses the supplied directory, or the home-directory fallback, then creates `plugins/env-catalog` (`server.ts:155-160`). | Directory creation errors escape initialization; there is no local catch in this path (`server.ts:152-160`). |
 | Master key | `master.key` exists and has 32 bytes. | Reads and reuses that key (`server.ts:162-166`). | File read errors escape initialization (`server.ts:162-166`). |
-| Master key | File is absent (`ENOENT`). | Creates a 32-byte key with mode `0600` and flag `wx`; on a concurrent `EEXIST` it re-reads and validates the winner. |
+| Master key | File is absent (`ENOENT`). | Writes a 32-byte key with mode `0600` to a temp file, fsyncs it, and publishes it with `link()` (no replace); on a concurrent `EEXIST` it re-reads and validates the winner. |
 | Master key | `master.key` exists with a length other than 32 bytes. | Logs path and length (never key bytes), throws `MasterKeyError`, and leaves the file untouched. Startup fails closed instead of orphaning encrypted rows. |
 | `kind` column | Column is present or absent after the table migration. | Leaves it intact when present; otherwise adds it with default `secret` for existing rows (`server.ts:214-221`). | Database inspection or alteration errors escape initialization (`server.ts:214-221`). |
 
@@ -101,7 +101,7 @@ Error messages of a failed check come from `lockFailureText` in `contracts.ts`; 
 | `env_get` | Agent tool `env_get` | BB agent | Retrieve decrypted secret or structured access by exact name. | BB agent tool runtime; plugin defines no additional permission predicate (`server.ts:602-634`). |
 | `env_set` | Agent tool `env_set` | BB agent | Save secret or structured access. | Any agent; journalled. |
 | `env_delete` | Agent tool `env_delete` | BB agent | Delete a named record. | Any agent; journalled. |
-| `env_request` | Agent tool `env_request` | BB agent in active thread | Open a secure request form and save its completed response. | BB agent tool runtime plus required thread context (`server.ts:861-959`). |
+| `env_request` | Agent tool `env_request` | BB agent in active thread | Open a secure request form and save its completed response; `saved` lists only names whose write succeeded, and an empty response or failed write returns `success: false`. | BB agent tool runtime plus required thread context (`server.ts:861-959`). |
 
 ### CLI commands
 

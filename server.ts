@@ -957,29 +957,45 @@ export default async function plugin(bb: BbPluginApi) {
           },
           icon: { glyph: "Lock" },
         },
+        // Runs when the form is submitted, BEFORE the catalog write. It describes the submission
+        // only; whether anything was stored is reported by env_request / the CLI after the write.
         describeSubmission: (value) => {
           try {
             const parsed = envRequestResponseSchema.safeParse(value);
-            const submitted = parsed.success ? parsed.data : null;
+            if (!parsed.success) {
+              return {
+                title: "Env Catalog form submitted",
+                detail: "The form response could not be read. Values are not shown.",
+                payload: { names: [], kinds: {} },
+              };
+            }
+            // List only names this request asked for, with the kind the form actually sent.
             const byName = new Map(options.fields.map((f) => [f.name, f]));
             const names: Array<{ name: string; kind: string }> = [];
-            if (submitted?.entries && submitted.entries.length > 0) {
+            const submitted = parsed.data;
+            if (submitted.entries && submitted.entries.length > 0) {
               for (const entry of submitted.entries) {
-                names.push({ name: entry.name, kind: entry.kind ?? byName.get(entry.name)?.kind ?? "secret" });
+                if (byName.has(entry.name)) names.push({ name: entry.name, kind: entry.kind });
               }
-            } else if (submitted?.values) {
+            } else if (submitted.values) {
               for (const name of Object.keys(submitted.values)) {
-                names.push({ name, kind: byName.get(name)?.kind ?? "secret" });
+                if (byName.has(name)) names.push({ name, kind: "secret" });
               }
-            } else {
-              for (const field of options.fields) {
-                names.push({ name: field.name, kind: field.kind ?? "secret" });
-              }
+            }
+            if (names.length === 0) {
+              return {
+                title: "Env Catalog form submitted empty",
+                detail: "No requested credentials were filled in. Values are not shown.",
+                payload: { names: [], kinds: {} },
+              };
             }
             const label = names.map((n) => `${n.name} (${n.kind})`).join(", ");
             return {
-              title: names.length === 1 ? `Saved ${names[0].name} to Env Catalog` : `Saved ${names.length} credentials to Env Catalog`,
-              detail: `Saved credential${names.length === 1 ? "" : "s"}: ${label}. Values are not shown.`,
+              title:
+                names.length === 1
+                  ? `Submitted ${names[0].name} to Env Catalog`
+                  : `Submitted ${names.length} credentials to Env Catalog`,
+              detail: `Form submitted with: ${label}. Values are not shown.`,
               payload: { names: names.map((n) => n.name), kinds: Object.fromEntries(names.map((n) => [n.name, n.kind])) },
             };
           } catch (err) {
@@ -1020,12 +1036,14 @@ export default async function plugin(bb: BbPluginApi) {
   async function persistRequestPayload(
     payload: import("./contracts.js").EnvRequestResponse,
     fields: Array<{ name: string; kind?: CredentialKind | null; description?: string | null; service?: string | null }>,
-  ): Promise<string[]> {
-    const savedNames: string[] = [];
+  ): Promise<{ saved: string[]; failed: { name: string; error: string } | null }> {
+    // A name is reported as saved only after its catalog write succeeded; the first failed
+    // write stops the batch, and the names after it are neither written nor reported.
+    const writes: Array<Parameters<typeof saveVariable>[0]> = [];
     if (payload.entries && payload.entries.length > 0) {
       for (const entry of payload.entries) {
         const fieldMeta = fields.find((f) => f.name === entry.name);
-        await saveVariable({
+        writes.push({
           name: entry.name,
           kind: parseKind(entry.kind ?? fieldMeta?.kind ?? "secret"),
           value: entry.value,
@@ -1033,22 +1051,58 @@ export default async function plugin(bb: BbPluginApi) {
           description: entry.description ?? fieldMeta?.description ?? undefined,
           service: entry.service ?? fieldMeta?.service ?? undefined,
         });
-        savedNames.push(entry.name);
       }
-      return savedNames;
+    } else {
+      for (const [key, val] of Object.entries(payload.values ?? {})) {
+        const fieldMeta = fields.find((f) => f.name === key);
+        writes.push({
+          name: key,
+          kind: "secret",
+          value: val,
+          description: fieldMeta?.description ?? undefined,
+          service: fieldMeta?.service ?? undefined,
+        });
+      }
     }
-    for (const [key, val] of Object.entries(payload.values ?? {})) {
-      const fieldMeta = fields.find((f) => f.name === key);
-      await saveVariable({
-        name: key,
-        kind: "secret",
-        value: val,
-        description: fieldMeta?.description ?? undefined,
-        service: fieldMeta?.service ?? undefined,
-      });
-      savedNames.push(key);
+    const saved: string[] = [];
+    for (const write of writes) {
+      try {
+        await saveVariable(write);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        bb.log.warn(
+          `Env Catalog: catalog write failed for requested '${write.name}' after ${saved.length} saved (values never logged): ${message}`,
+        );
+        return { saved, failed: { name: write.name, error: message } };
+      }
+      saved.push(write.name);
     }
-    return savedNames;
+    bb.log.info(
+      `Env Catalog: saved ${saved.length} requested credential(s) after catalog write: ${saved.join(", ") || "(none)"}`,
+    );
+    return { saved, failed: null };
+  }
+
+  /** Agent/CLI text for a finished request; "saved" only for names whose write succeeded. */
+  function describePersistResult(result: { saved: string[]; failed: { name: string; error: string } | null }): {
+    success: boolean;
+    message: string;
+  } {
+    const savedPart =
+      result.saved.length > 0 ? `Saved and encrypted in Env Catalog: ${result.saved.join(", ")}.` : "Nothing was saved.";
+    if (result.failed) {
+      return {
+        success: false,
+        message: `Could not save '${result.failed.name}' to Env Catalog (${result.failed.error}). ${savedPart}`,
+      };
+    }
+    if (result.saved.length === 0) {
+      return { success: false, message: "The form was submitted without any credentials. Nothing was saved." };
+    }
+    return {
+      success: true,
+      message: `${savedPart} The values are preserved for future use and never disclosed in chat history.`,
+    };
   }
 
   bb.agents.registerTool({
@@ -1141,12 +1195,14 @@ export default async function plugin(bb: BbPluginApi) {
         });
       }
 
-      const savedNames = await persistRequestPayload(promptResult.payload, fields);
+      const persisted = await persistRequestPayload(promptResult.payload, fields);
+      const outcome = describePersistResult(persisted);
 
       return JSON.stringify({
-        success: true,
-        saved: savedNames,
-        message: `Successfully received and encrypted ${savedNames.join(", ")} in Env Catalog. The values are preserved for future use and never disclosed in chat history.`,
+        success: outcome.success,
+        saved: persisted.saved,
+        ...(persisted.failed ? { failed: persisted.failed.name, error: persisted.failed.error } : {}),
+        message: outcome.message,
       });
     },
   });
@@ -1425,11 +1481,14 @@ export default async function plugin(bb: BbPluginApi) {
             return error(`Secret request cancelled (${promptResult.reason}).`);
           }
 
-          const savedNames = await persistRequestPayload(promptResult.payload, fields);
+          const persisted = await persistRequestPayload(promptResult.payload, fields);
+          if (persisted.failed || persisted.saved.length === 0) {
+            return error(describePersistResult(persisted).message);
+          }
 
           return reply(
-            { success: true, saved: savedNames },
-            `Saved ${savedNames.length} secret${savedNames.length === 1 ? "" : "s"} to Env Catalog: ${savedNames.join(", ")}.\n`
+            { success: true, saved: persisted.saved },
+            `Saved ${persisted.saved.length} secret${persisted.saved.length === 1 ? "" : "s"} to Env Catalog: ${persisted.saved.join(", ")}.\n`
           );
         }
 

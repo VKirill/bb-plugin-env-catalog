@@ -11,7 +11,9 @@ import plugin from "../server.ts";
 
 type Handler = (input: any, ctx?: any) => Promise<any>;
 
-async function boot(opts: { dataDir?: string; db?: Database.Database; keyBytes?: Buffer } = {}) {
+async function boot(
+  opts: { dataDir?: string; db?: Database.Database; keyBytes?: Buffer; formAnswer?: (request: any) => unknown } = {},
+) {
   const handlers = new Map<string, Handler>();
   const tools = new Map<string, (input: any, ctx: any) => Promise<string>>();
   const registered: Array<{ name: string; description: string; parameters: unknown }> = [];
@@ -50,7 +52,12 @@ async function boot(opts: { dataDir?: string; db?: Database.Database; keyBytes?:
     },
     cli: { register: (c: any) => (cli = c) },
     settings: { define: () => ({ get: async () => ({}), onChange() {} }) },
-    ui: { requestInput: (request: unknown) => (forms.push(request), new Promise(() => {})) },
+    ui: {
+      requestInput: (request: unknown) => (
+        forms.push(request),
+        opts.formAnswer ? Promise.resolve(opts.formAnswer(request)) : new Promise(() => {})
+      ),
+    },
     sdk: {
       threads: { get: async ({ threadId }: { threadId: string }) => ({ id: threadId, title: `Title of ${threadId}`, titleFallback: null, projectId: "proj_1" }) },
       projects: { get: async () => ({ name: "Shorts" }) },
@@ -225,7 +232,8 @@ test("a valid master.key decrypts records saved before a reload", async () => {
   const first = await boot({ dataDir, db: new Database(dbPath), keyBytes });
   await first.call("env_save", { name: "RELOAD_KEY", value: "reload-secret-1" });
   first.db.close();
-  const second = await boot({ dataDir, db: new Database(dbPath), keyBytes });
+  // No keyBytes on the second start: it must use the key file the first start left on disk.
+  const second = await boot({ dataDir, db: new Database(dbPath) });
   assert.equal((await second.call("env_get_value", { name: "RELOAD_KEY" })).value, "reload-secret-1");
   assert.deepEqual(readFileSync(join(dataDir, "plugins", "env-catalog", "master.key")), keyBytes);
   assert.doesNotMatch(second.logs.info.join("\n"), /reload-secret-1/);
@@ -234,7 +242,7 @@ test("a valid master.key decrypts records saved before a reload", async () => {
 
 test("env_request passes presentation and a secret-free describeSubmission to requestInput", async () => {
   const h = await boot();
-  void h.tools.get("env_request")!({ name: "REQ_KEY", kind: "secret" }, h.agentCtx());
+  void h.tools.get("env_request")!({ names: ["REQ_KEY", "FTP_X", "SSH_X", "LOGIN_X"], kind: "secret" }, h.agentCtx());
   await h.tick();
   assert.equal(h.forms.length, 1);
   const form = h.forms[0] as any;
@@ -253,7 +261,73 @@ test("env_request passes presentation and a secret-free describeSubmission to re
     const serialized = JSON.stringify(described);
     for (const needle of expected) assert.match(serialized, new RegExp(needle));
     assert.doesNotMatch(serialized, /topsecret-123|ftp-pass-xyz|ftp\.example|PRIVATE-KEY-MATERIAL|login-pass-xyz/);
+    // The row describes a submission; it runs before the catalog write, so it never claims a save.
+    assert.match(described.title, /Submitted/);
+    assert.doesNotMatch(serialized, /sav(ed|ing)/i);
     assert.equal((described.payload as any).names.length >= 1, true);
     assert.doesNotMatch(JSON.stringify(described.payload), /topsecret|pass|PRIVATE|example/);
   }
+});
+
+test("describeSubmission lists no credential for an empty, invalid or unrequested response", async () => {
+  const h = await boot();
+  void h.tools.get("env_request")!({ names: ["REQ_KEY", "OTHER_KEY"], kind: "secret" }, h.agentCtx());
+  await h.tick();
+  const form = h.forms[0] as any;
+  for (const value of [{}, { entries: [] }, { values: {} }, { entries: "broken" }, null, { values: { NOT_ASKED: "x-secret-1" } }]) {
+    const described = await form.describeSubmission(value);
+    const serialized = JSON.stringify(described);
+    assert.deepEqual(described.payload.names, [], `no names for ${JSON.stringify(value)}`);
+    assert.doesNotMatch(serialized, /REQ_KEY|OTHER_KEY|NOT_ASKED|x-secret-1/);
+    assert.doesNotMatch(serialized, /sav(ed|ing)/i);
+  }
+});
+
+const submitted = (value: unknown) => () => ({ outcome: "submitted", value });
+
+test("env_request with an empty form response saves nothing and does not report a save", async () => {
+  const h = await boot({ formAnswer: submitted({}) });
+  const out = parse(await h.tools.get("env_request")!({ name: "REQ_EMPTY" }, h.agentCtx()));
+  assert.equal(out.success, false);
+  assert.deepEqual(out.saved, []);
+  assert.match(out.message, /Nothing was saved/);
+  assert.doesNotMatch(out.message, /REQ_EMPTY/);
+  await assert.rejects(h.call("env_get_value", { name: "REQ_EMPTY" }));
+});
+
+test("env_request reports nothing as saved when the catalog write fails", async () => {
+  const h = await boot({
+    formAnswer: submitted({
+      entries: [
+        { name: "REQ_FAIL_A", kind: "secret", value: "fail-secret-a" },
+        { name: "REQ_FAIL_B", kind: "secret", value: "fail-secret-b" },
+      ],
+    }),
+  });
+  h.db.exec(
+    "CREATE TRIGGER fail_write BEFORE INSERT ON env_variables WHEN NEW.name LIKE 'REQ_FAIL_%' BEGIN SELECT RAISE(ABORT, 'disk is full'); END",
+  );
+  const out = parse(await h.tools.get("env_request")!({ names: ["REQ_FAIL_A", "REQ_FAIL_B"] }, h.agentCtx()));
+  assert.equal(out.success, false);
+  assert.deepEqual(out.saved, []);
+  assert.equal(out.failed, "REQ_FAIL_A");
+  assert.match(out.message, /Could not save 'REQ_FAIL_A'.*Nothing was saved/s);
+  assert.doesNotMatch(JSON.stringify(out), /fail-secret/);
+  for (const name of ["REQ_FAIL_A", "REQ_FAIL_B"]) await assert.rejects(h.call("env_get_value", { name }));
+  assert.match(h.logs.warn.join("\n"), /catalog write failed for requested 'REQ_FAIL_A'/);
+  assert.doesNotMatch([...h.logs.info, ...h.logs.warn, ...h.logs.error].join("\n"), /fail-secret/);
+
+  // The CLI request path fails the same way instead of printing "Saved".
+  const res = await h.cli().run(["request", "REQ_FAIL_A", "--thread", "thr_cli"], { threadId: "thr_cli", signal: new AbortController().signal });
+  assert.notEqual(res.exitCode, 0);
+  assert.doesNotMatch(`${res.stdout ?? ""}`, /Saved/);
+});
+
+test("env_request reports a credential as saved only after its catalog write succeeded", async () => {
+  const h = await boot({ formAnswer: submitted({ entries: [{ name: "REQ_OK", kind: "secret", value: "ok-secret-1" }] }) });
+  const out = parse(await h.tools.get("env_request")!({ name: "REQ_OK" }, h.agentCtx()));
+  assert.equal(out.success, true);
+  assert.deepEqual(out.saved, ["REQ_OK"]);
+  assert.match(out.message, /Saved and encrypted in Env Catalog: REQ_OK/);
+  assert.equal((await h.call("env_get_value", { name: "REQ_OK" })).value, "ok-secret-1");
 });

@@ -1,6 +1,15 @@
 import { randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import {
+  closeSync,
+  fsyncSync,
+  linkSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  unlinkSync,
+  writeSync,
+} from "node:fs";
+import { basename, dirname, join } from "node:path";
 
 export const MASTER_KEY_BYTES = 32;
 
@@ -41,12 +50,44 @@ function validateKey(buf: Buffer, keyPath: string, log?: MasterKeyLogger): Buffe
   );
 }
 
+/** Write `key` to a private temp file beside `keyPath` and flush it to disk. Returns the temp path. */
+function writeTempKey(keyPath: string, key: Buffer): string {
+  const tempPath = join(
+    dirname(keyPath),
+    `.${basename(keyPath)}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`,
+  );
+  const fd = openSync(tempPath, "wx", 0o600);
+  try {
+    let offset = 0;
+    while (offset < key.length) offset += writeSync(fd, key, offset, key.length - offset);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  return tempPath;
+}
+
+function removeTempKey(tempPath: string, log?: MasterKeyLogger): void {
+  try {
+    unlinkSync(tempPath);
+  } catch (err) {
+    if (!isErrno(err, "ENOENT")) {
+      log?.warn?.(`[master-key] Could not remove temporary key file ${tempPath}: ${errorCode(err)}`);
+    }
+  }
+}
+
 /**
  * Load the AES-256 master key, creating it only when it is absent.
  *
  * Fail-closed: an existing file with a wrong length, or a path that cannot
  * be read for a reason other than ENOENT, is never overwritten. Overwriting
  * would silently orphan every record encrypted with the previous key.
+ *
+ * Creation is atomic and never replaces a key: the 32 bytes are written and
+ * fsynced to a temp file first, then published with `link()`, which fails
+ * with EEXIST when `keyPath` already exists. A concurrent startup therefore
+ * sees either no key or a complete one, never a partially written file.
  */
 export function loadOrCreateMasterKey(keyPath: string, log?: MasterKeyLogger): Buffer {
   let existing: Buffer;
@@ -58,10 +99,12 @@ export function loadOrCreateMasterKey(keyPath: string, log?: MasterKeyLogger): B
       throw err;
     }
 
-    mkdirSync(dirname(keyPath), { recursive: true });
     const created = randomBytes(MASTER_KEY_BYTES);
+    let tempPath: string | undefined;
     try {
-      writeFileSync(keyPath, created, { mode: 0o600, flag: "wx" });
+      mkdirSync(dirname(keyPath), { recursive: true });
+      tempPath = writeTempKey(keyPath, created);
+      linkSync(tempPath, keyPath);
     } catch (writeErr) {
       if (!isErrno(writeErr, "EEXIST")) {
         log?.error?.(
@@ -83,6 +126,9 @@ export function loadOrCreateMasterKey(keyPath: string, log?: MasterKeyLogger): B
         throw readErr;
       }
       return validateKey(raced, keyPath, log);
+    } finally {
+      // master.key (if published) is a second link to the same inode; drop the temp name.
+      if (tempPath) removeTempKey(tempPath, log);
     }
     log?.info?.(`[master-key] Created new 32-byte master.key at ${keyPath} (mode 0600)`);
     return created;

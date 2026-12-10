@@ -15,11 +15,11 @@ sources:
 
 # Credential Import and Export
 
-TL;DR: The page and CLI export the full catalog as JSON or `.env` text, import either format (`server.ts:366-559`, `app.tsx:426-435`, `app.tsx:519-547`).
+TL;DR: The page exports the full catalog as JSON or `.env` text and imports either format; the CLI exports but has no import command (`server.ts`, `app.tsx`).
 
 ## Purpose
 
-Import/export moves catalog records between Env Catalog and files. The plugin never reads BB's own database: values in BB Machine Environment are secret by design and the SDK does not return them, so they are re-entered here instead.ts:493-559`).
+Import/export moves catalog records between Env Catalog and files. The plugin never reads BB's own database: values in BB Machine Environment are secret by design and the SDK does not return them, so they are re-entered here instead (the former machine-environment import was removed in 0.3.4; see [Decisions](../decisions.md)).
 
 ## How it works
 
@@ -28,7 +28,7 @@ Import/export moves catalog records between Env Catalog and files. The plugin ne
 3. Import in the page selects JSON when trimmed content starts with `[`; otherwise it selects `env`, and calls `env_import` with overwrite enabled (`app.tsx:529-547`).
 4. JSON import accepts an array of named items, skips non-string values for secret-kind entries, and saves recognized items (`server.ts:408-441`).
 5. `env` import treats each assignment as a secret value; preceding `#` lines become description text (`server.ts:442-485`).
-7. A positive import count publishes a realtime event so the page refreshes (`server.ts:487-490`, `server.ts:549-554`, `app.tsx:426-435`).
+6. A positive import count publishes a realtime event so the page refreshes.
 
 ### Modes
 
@@ -47,7 +47,6 @@ Import/export moves catalog records between Env Catalog and files. The plugin ne
 
 - Import overwrite defaults to `true` in the RPC schema and the page explicitly sends `true` (`server.ts:112-120`, `app.tsx:535-539`).
 - CLI export defaults to `env`; `--format json` selects JSON (`server.ts:1242-1248`).
-- Machine-environment import saves records as secrets and uses inferred service and note metadata (`server.ts:534-543`).
 - Export includes decrypted values, so exported content is sensitive even though database values are encrypted (`server.ts:366-405`).
 
 ## Public API
@@ -66,7 +65,6 @@ See [API](../api.md) for all interfaces and [Data model](../data-model.md) for p
 - Import has no transaction spanning the full file; each accepted row saves independently (`server.ts:408-435`, `server.ts:476-481`).
 - The page's format detector only treats content starting with `[` as JSON (`app.tsx:534-539`).
 
-<!-- lane-pilot:backlinks -->
 ## Referenced by
 
 - [Env Catalog API and Commands](../api.md)

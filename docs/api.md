@@ -16,7 +16,7 @@ sources:
 
 # Env Catalog API and Commands
 
-TL;DR: The plugin exposes seven BB RPC operations, five BB agent tools, and seven CLI commands. `env_delete` is an RPC operation, while `bb env-catalog request` is a CLI command; neither is an HTTP route (`server.ts:56-128`, `server.ts:562-959`, `server.ts:1046-1087`).
+TL;DR: The plugin exposes twelve BB RPC operations (6 catalog + `journal_list` + 5 lock RPCs), five BB agent tools, and seven CLI commands. `env_delete` is an RPC operation, while `bb env-catalog request` is a CLI command; neither is an HTTP route (`server.ts:56-128`, `server.ts:562-959`, `server.ts:1046-1087`).
 
 ## Purpose
 
@@ -24,7 +24,7 @@ This page catalogs the plugin's callable interfaces. The source registers BB RPC
 
 ## How it works
 
-1. `rpcContract` declares input and output schemas for seven UI operations (`server.ts:56-128`).
+1. `rpcContract` declares input and output schemas for twelve UI operations: 6 catalog operations, `journal_list`, and 5 lock operations.
 2. The server registers handlers for those operations (`server.ts:562-599`).
 3. The React app calls RPC through `useRpc` and subscribes to `env-catalog:changed` events (`app.tsx:366-394`).
 4. The server separately registers agent tools and a CLI command group (`server.ts:601-959`, `server.ts:1046-1087`).
@@ -32,7 +32,7 @@ This page catalogs the plugin's callable interfaces. The source registers BB RPC
 ### Plugin initialization (`plugin`)
 
 1. BB calls the default-exported async `plugin` function. It logs startup, chooses `bb.server.experimental_dataDir` when set or falls back to `$HOME/.bb` (using `~/.bb` when `HOME` is unset), then creates the `plugins/env-catalog` directory recursively (`server.ts:152-160`).
-2. It reads `master.key` if present. Exactly 32 bytes are reused; a different length is replaced with 32 random bytes. If the file is absent, a new 32-byte key is generated. Both write paths request mode `0600` (`server.ts:162-173`).
+2. It loads `master.key` through the fail-closed guard (`src/modules/catalog/server/repositories/master-key.ts`). Exactly 32 bytes are reused unchanged. An absent file is created with 32 random bytes and mode `0600` (flag `wx`, so a concurrent startup re-reads instead of overwriting). An existing file of any other length stops startup with `MasterKeyError` and is left untouched; so do unreadable paths (for example a directory) other than `ENOENT`.
 3. The nested `encrypt` function stores AES-256-GCM output as base64 IV, authentication tag, and ciphertext separated by colons. `decrypt` returns values unchanged when they do not have three colon-separated parts; otherwise it decrypts with the loaded key (`server.ts:175-196`).
 4. The server obtains BB's plugin database and migrates the `env_variables` table plus the `service` index (`server.ts:199-212`).
 5. It inspects the table columns and adds `kind TEXT NOT NULL DEFAULT 'secret'` only when that column is missing (`server.ts:214-221`).
@@ -41,7 +41,8 @@ This page catalogs the plugin's callable interfaces. The source registers BB RPC
 |---|---|---|---|
 | Data directory | BB supplies `experimental_dataDir`, or it is absent. | Uses the supplied directory, or the home-directory fallback, then creates `plugins/env-catalog` (`server.ts:155-160`). | Directory creation errors escape initialization; there is no local catch in this path (`server.ts:152-160`). |
 | Master key | `master.key` exists and has 32 bytes. | Reads and reuses that key (`server.ts:162-166`). | File read errors escape initialization (`server.ts:162-166`). |
-| Master key | File is absent or has a length other than 32 bytes. | Generates a 32-byte key and writes it with requested mode `0600` (`server.ts:166-173`). | Write errors escape initialization. Replacing a malformed key leaves existing ciphertext without its former key (`server.ts:166-173`, `server.ts:184-196`). |
+| Master key | File is absent (`ENOENT`). | Creates a 32-byte key with mode `0600` and flag `wx`; on a concurrent `EEXIST` it re-reads and validates the winner. |
+| Master key | `master.key` exists with a length other than 32 bytes. | Logs path and length (never key bytes), throws `MasterKeyError`, and leaves the file untouched. Startup fails closed instead of orphaning encrypted rows. |
 | `kind` column | Column is present or absent after the table migration. | Leaves it intact when present; otherwise adds it with default `secret` for existing rows (`server.ts:214-221`). | Database inspection or alteration errors escape initialization (`server.ts:214-221`). |
 
 The directory, key-file, database, and migration operations have no startup-level catch, so their thrown errors reject `plugin` initialization (`server.ts:152-221`).
@@ -133,7 +134,6 @@ Schema validation errors reject invalid RPC inputs before a handler runs (`serve
 
 See [catalog management](features/catalog-management.md), [agent access](features/agent-access.md), and [import/export](features/import-export.md) for capability behavior.
 
-<!-- lane-pilot:backlinks -->
 ## Referenced by
 
 - [Agent Access to Credentials](features/agent-access.md)

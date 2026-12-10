@@ -17,9 +17,9 @@ sources:
 
 ## Identity
 
-- BB plugin package: `bb-plugin-env-catalog`, version `0.3.0` (`package.json:2-7`).
+- BB plugin package: `bb-plugin-env-catalog`, version `0.4.0` (`package.json:2-7`).
 - Server entry: `server.ts`; UI entry: `app.tsx` (`package.json:9-18`).
-- Plugin SDK minimum: BB `>=0.43`, SDK `>=0.4.87` (`package.json:5-7`).
+- Plugin SDK minimum: BB `>=0.43`, SDK `>=0.6.216` (`package.json:5-7`).
 - Purpose and user surfaces: [overview](docs/overview.md).
 
 ## Entry points
@@ -35,7 +35,7 @@ sources:
 - The SQLite primary key is credential `name`; saving the same name replaces its row and preserves `created_at` (`server.ts:202-210`, `server.ts:327-350`; [data model](docs/data-model.md)).
 - Values in `encrypted_value` use AES-256-GCM; the plugin master key is a separate file under the BB data directory (`server.ts:155-196`; [data model](docs/data-model.md)).
 - Credential kinds are `secret`, `ftp`, `ssh`, and `login`; structured forms are validated before packing (`kinds.ts:3-6`, `kinds.ts:57-103`; [catalog management](docs/features/catalog-management.md)).
-- A bad-length master-key file is replaced with a fresh random key; existing encrypted values then cannot be decrypted (`server.ts:162-172`, `server.ts:184-196`; [gotchas](docs/gotchas.md)).
+- A bad-length master-key file stops startup with `MasterKeyError` and is left untouched; existing encrypted values then keep their matching key requirement (`src/modules/catalog/server/repositories/master-key.ts`; [gotchas](docs/gotchas.md)).
 
 ## Conventions
 

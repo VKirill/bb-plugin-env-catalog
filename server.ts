@@ -1,7 +1,12 @@
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
+import {
+  defineRpcContract,
+  type BbPluginApi,
+  type ExperimentalPluginRpcHandlerContext,
+  type ExperimentalPluginRpcHandlersWithContext,
+} from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
   ENV_CATALOG_LOCK_CHANGED,
@@ -22,6 +27,7 @@ import {
 } from "./kinds.js";
 import { JOURNAL_MIGRATIONS, createJournalStore, type JournalInput } from "./lib/journal.js";
 import { PAGE_LOCK_JOURNAL_NAME, UI_LOCK_MIGRATIONS, createUiLock, parseLockConfig } from "./lib/ui-lock.js";
+import { loadOrCreateMasterKey } from "./src/modules/catalog/index.js";
 
 export interface EnvRecord {
   name: string;
@@ -187,14 +193,6 @@ export const rpcContract = defineRpcContract({
   },
 });
 
-/** The host passes each call's context (caller) as a second argument; SDK 0.4.87 types only the first. */
-type RpcHandlers = {
-  [M in keyof typeof rpcContract]: (
-    input: z.output<(typeof rpcContract)[M]["input"]>,
-    context?: unknown,
-  ) => Promise<z.input<(typeof rpcContract)[M]["output"]>>;
-};
-
 export const ENV_CATALOG_CHANGED = "env-catalog:changed";
 
 function intRange(limit: { min: number; max: number }) {
@@ -233,16 +231,14 @@ export default async function plugin(bb: BbPluginApi) {
 
   const keyPath = join(pluginStorageDir, "master.key");
   let masterKey: Buffer;
-  if (existsSync(keyPath)) {
-    masterKey = readFileSync(keyPath);
-    if (masterKey.length !== 32) {
-      masterKey = randomBytes(32);
-      writeFileSync(keyPath, masterKey, { mode: 0o600 });
-    }
-  } else {
-    masterKey = randomBytes(32);
-    writeFileSync(keyPath, masterKey, { mode: 0o600 });
+  try {
+    masterKey = loadOrCreateMasterKey(keyPath, bb.log);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    bb.log.error(`[master-key] Startup aborted because master.key could not be loaded: ${message}`);
+    throw err;
   }
+  bb.log.info(`Env Catalog storage ready at ${pluginStorageDir} (master.key initialized)`);
 
   function encrypt(plainText: string): string {
     const iv = randomBytes(12);
@@ -292,6 +288,7 @@ export default async function plugin(bb: BbPluginApi) {
       description:
         "Kind of the next PIN or password you set on the Env Catalog page: pin (digits only) or password (any characters). A PIN that is already set keeps its kind until you change it.",
       options: [...LOCK_KINDS],
+      experimental_optionLabels: { pin: "PIN (digits)", password: "Password" },
       default: "pin",
     },
     autoLockMinutes: {
@@ -652,9 +649,8 @@ export default async function plugin(bb: BbPluginApi) {
    * Page RPCs need an unlock token once a PIN is set. Other plugins (callRpc, verified by the host)
    * pass: they read credentials the way agents and the CLI do.
    */
-  function gate(token: string | null | undefined, context: unknown): void {
-    const caller = (context as { experimental_caller?: { kind?: string } } | undefined)?.experimental_caller;
-    if (caller?.kind === "plugin") return;
+  function gate(token: string | null | undefined, context?: ExperimentalPluginRpcHandlerContext): void {
+    if (context?.experimental_caller?.kind === "plugin") return;
     uiLock.requireUnlocked(token ?? null);
   }
 
@@ -665,7 +661,7 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   // Register RPC Handlers for Frontend UI
-  const handlers: RpcHandlers = {
+  const handlers: ExperimentalPluginRpcHandlersWithContext<typeof rpcContract> = {
     env_list: async ({ unlockToken, query, kind }, context) => {
       gate(unlockToken, context);
       return { variables: await listSummaries(query, kind) };
@@ -730,6 +726,7 @@ export default async function plugin(bb: BbPluginApi) {
     },
   };
   bb.rpc.register(rpcContract, handlers);
+  bb.log.info("Env Catalog RPC handlers registered");
 
   // Register Agent Tools
   bb.agents.registerTool({
@@ -953,6 +950,45 @@ export default async function plugin(bb: BbPluginApi) {
         threadId: options.threadId,
         rendererId: ENV_REQUEST_RENDERER_ID,
         title,
+        presentation: {
+          label: {
+            pending: `Waiting for ${options.fields.length} credential${options.fields.length === 1 ? "" : "s"}`,
+            completed: `Submitted ${options.fields.length} credential${options.fields.length === 1 ? "" : "s"}`,
+          },
+          icon: { glyph: "Lock" },
+        },
+        describeSubmission: (value) => {
+          try {
+            const parsed = envRequestResponseSchema.safeParse(value);
+            const submitted = parsed.success ? parsed.data : null;
+            const byName = new Map(options.fields.map((f) => [f.name, f]));
+            const names: Array<{ name: string; kind: string }> = [];
+            if (submitted?.entries && submitted.entries.length > 0) {
+              for (const entry of submitted.entries) {
+                names.push({ name: entry.name, kind: entry.kind ?? byName.get(entry.name)?.kind ?? "secret" });
+              }
+            } else if (submitted?.values) {
+              for (const name of Object.keys(submitted.values)) {
+                names.push({ name, kind: byName.get(name)?.kind ?? "secret" });
+              }
+            } else {
+              for (const field of options.fields) {
+                names.push({ name: field.name, kind: field.kind ?? "secret" });
+              }
+            }
+            const label = names.map((n) => `${n.name} (${n.kind})`).join(", ");
+            return {
+              title: names.length === 1 ? `Saved ${names[0].name} to Env Catalog` : `Saved ${names.length} credentials to Env Catalog`,
+              detail: `Saved credential${names.length === 1 ? "" : "s"}: ${label}. Values are not shown.`,
+              payload: { names: names.map((n) => n.name), kinds: Object.fromEntries(names.map((n) => [n.name, n.kind])) },
+            };
+          } catch (err) {
+            bb.log.warn(
+              `Env Catalog: could not describe secret-request submission (${options.fields.length} field(s)): ${err instanceof Error ? err.message : String(err)}`,
+            );
+            return { title: "Submitted to Env Catalog", detail: "Credentials were submitted. Values are not shown." };
+          }
+        },
         payload: {
           purpose: options.purpose ?? null,
           fields: options.fields.map((f) => ({
@@ -974,6 +1010,9 @@ export default async function plugin(bb: BbPluginApi) {
     if (!parsed.success) {
       throw new Error("Invalid response received from secret input form.");
     }
+    bb.log.info(
+      `Env Catalog secret request submitted (${parsed.data.entries?.length ?? Object.keys(parsed.data.values ?? {}).length} credential(s); names only, values never logged)`,
+    );
 
     return { outcome: "submitted", payload: parsed.data };
   }

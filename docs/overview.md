@@ -29,7 +29,7 @@ BB provides three main access surfaces. The UI offers search, view, edit, delete
 ## Stack
 
 - TypeScript with strict checking and ES2022 target (`tsconfig.json:1-22`).
-- BB Plugin SDK `0.4.87` for plugin APIs, app slots, and RPC (`package.json:26-29`, `server.ts:4`, `app.tsx:4-14`).
+- BB Plugin SDK `0.6.216` for plugin APIs, app slots, and RPC (`package.json`, `server.ts`, `app.tsx`).
 - SQLite through BB storage migrations; `better-sqlite3` is a development dependency used only by tests; runtime code never loads it or opens BB's `bb.db` (`lib/no-bb-db.test.ts`).
 - Zod `^4.3.6` for RPC and credential validation (`package.json:25`, `server.ts:6`, `kinds.ts:1`).
 - React app with HugeIcons and Radix UI dependencies (`package.json:20-25`, `package.json:30-38`).

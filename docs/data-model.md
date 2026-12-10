@@ -73,7 +73,7 @@ At most one row (`id = 1`): `failures` (wrong attempts since the last success) a
 
 ### Key and encrypted payload
 
-The AES-256 key is stored outside SQLite as `master.key` in the plugin storage directory. The file is created with mode `0600`; encryption uses a random 12-byte IV and stores the authentication tag alongside the ciphertext (`server.ts:155-196`).
+The AES-256 key is stored outside SQLite as `master.key` in the plugin storage directory, next to the catalog database. It is created with mode `0600` only when absent; a wrong-length existing file stops startup and is never overwritten. Encryption uses a random 12-byte IV and stores the authentication tag alongside the ciphertext (`src/modules/catalog/server/repositories/master-key.ts`, `server.ts`).
 
 Structured payloads include version `1`, kind, and validated access fields; plain secrets remain the decrypted text (`kinds.ts:44-78`). FTP, SSH, and login field meanings and limits are defined in [Credential Catalog Management](features/catalog-management.md#credential-modes).
 
@@ -99,12 +99,11 @@ The table has no status-like column. Credential lifecycle is create/replace, rea
 |---|---|---|
 | UI list, reveal, edit, save, delete | `env_save`, `env_delete` handlers | `env_list`, `env_get_value` handlers (`server.ts:562-599`) |
 | Agent tools | `env_set`, `env_delete`, completed `env_request` | `env_list`, `env_get` (`server.ts:601-959`) |
-| CLI | `set`, `delete`, completed `request`, machine import | `list`, `get`, `export` (`server.ts:1046-1258`) |
+| CLI | `set`, `delete`, completed `request` | `list`, `get`, `export` (`server.ts`) |
 | File import/export | `importContent` writes records; export is read-only | `env_variables` rows (`server.ts:366-491`) |
 
-No retention schedule, expiration field, or cleanup job appears in this plugin's code (`server.ts:199-212`, `server.ts:1265-1268`). See [Gotchas](gotchas.md) for key-file replacement and export handling.
+No retention schedule, expiration field, or cleanup job appears in this plugin's code. See [Gotchas](gotchas.md) for the fail-closed key file and export handling.
 
-<!-- lane-pilot:backlinks -->
 ## Referenced by
 
 - [Env Catalog Architecture](architecture.md)

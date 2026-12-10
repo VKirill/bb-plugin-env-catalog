@@ -28,9 +28,11 @@
     "i18n.ts",
     "components",
     "lib",
-    "hooks"
+    "hooks",
+    "src"
   ],
   "exclude": [
-    "lib/*.test.ts"
+    "lib/*.test.ts",
+    "src/**/*.test.ts"
   ]
 }

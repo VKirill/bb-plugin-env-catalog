@@ -15,17 +15,17 @@ sources:
 
 # Env Catalog Gotchas
 
-TL;DR: Credential handling has sharp edges around master-key replacement, `.env` round trips, path-specific name validation, and exports containing plaintext (`server.ts:162-172`, `server.ts:388-405`, `server.ts:442-485`).
+TL;DR: Credential handling has sharp edges around a fail-closed master key, `.env` round trips, path-specific name validation, and exports containing plaintext (`src/modules/catalog/server/repositories/master-key.ts`, `server.ts`, `kinds.ts`).
 
 ## Critical
 
-### A malformed-length master key is replaced, not recovered
+### A malformed-length master key stops startup; it is never replaced
 
-**Problem:** If `master.key` exists but is not exactly 32 bytes, startup generates a new random key and overwrites the file (`server.ts:162-172`).
+**Problem:** If `master.key` exists but is not exactly 32 bytes, startup logs the path and length and throws `MasterKeyError` without touching the file (`src/modules/catalog/server/repositories/master-key.ts`).
 
-**Risk:** Existing AES-GCM ciphertext cannot be decrypted with the replacement key (`server.ts:184-196`).
+**Risk:** The plugin stays down until an operator restores the matching 32-byte key. A silent replacement would be worse: existing AES-GCM ciphertext could never be decrypted with the new key.
 
-**Workaround:** Preserve the valid key file with the catalog database; restore the matching key before starting the plugin.
+**Workaround:** Preserve the valid key file with the catalog database; restore the matching key before starting the plugin. Remove a wrong-length file only intentionally, knowing all records encrypted with it become unreadable without the original key.
 
 ### Export output contains decrypted credentials
 
@@ -55,14 +55,6 @@ TL;DR: Credential handling has sharp edges around master-key replacement, `.env`
 
 ## Medium
 
-### Machine-environment import skips failures and reports a count
-
-**Problem:** Missing source files or invalid key encoding returns zero; individual row decryption failures are logged and skipped (`server.ts:493-505`, `server.ts:515-555`).
-
-**Risk:** A partial migration can finish with a lower imported count than the source record count.
-
-**Workaround:** Compare the reported count with expected source entries and inspect BB server logs for decryption warnings.
-
 ## Low
 
 ### CLI has no file-import command
@@ -73,7 +65,6 @@ TL;DR: Credential handling has sharp edges around master-key replacement, `.env`
 
 **Workaround:** Use the UI import action or call `env_import` through the BB plugin RPC interface (`app.tsx:833-864`, `server.ts:593-595`).
 
-<!-- lane-pilot:backlinks -->
 ## Referenced by
 
 - [Env Catalog API and Commands](api.md)

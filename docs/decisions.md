@@ -25,7 +25,7 @@ TL;DR: The implementation records encrypted plugin-owned credential storage and 
 
 **Status:** Active.
 
-**Consequences:** Database rows do not contain plaintext values; reading values requires the matching 32-byte key. Key replacement prevents decryption of existing rows (`server.ts:162-172`, `server.ts:184-196`).
+**Consequences:** Database rows do not contain plaintext values; reading values requires the matching 32-byte key. A wrong-length key stops startup instead of being replaced (decision 009), so a damaged key cannot silently orphan existing rows.
 
 **Sources:** `server.ts:155-212`, `server.ts:311-350`.
 
@@ -138,3 +138,13 @@ Every issuance (tool, CLI, and a plugin's `env_get_value`) is a row in `env_issu
 **Consequences:** The lock protects the page, not the catalog. A person who can start a BB thread can ask an agent for a value. On a BB host older than SDK 0.5.24 the RPC context has no caller, so other plugins that call `env_get_value` are refused while a PIN is set. See `docs/features/page-lock.md`.
 
 **Sources:** `lib/ui-lock.ts`, `server.ts` (`gate`, `lock_*` handlers, CLI `lock`), `app.tsx` (`EnvCatalogNavPage`, `LockScreen`, `LockSettingsDialog`).
+
+## 009. Fail-closed master key next to `data.db` (SDK 0.6.216 sync)
+
+**Context:** Startup used to replace a `master.key` whose length was not 32 bytes. The replacement silently orphaned every record encrypted with the old key.
+
+**Decision:** `loadOrCreateMasterKey` (`src/modules/catalog/server/repositories/master-key.ts`) reuses an existing 32-byte key unchanged, creates one only when the file is absent (`ENOENT`, mode `0600`, flag `wx`), and otherwise logs path and length (never key bytes) and throws `MasterKeyError` without touching the file. The key stays at `<dataDir>/plugins/env-catalog/master.key`, a sibling of `data.db`, and deliberately not in `bb.storage.experimental_directory()`: the SDK documents that the `files/` directory is deleted on plugin uninstall while `data.db` survives, so a key stored there could be lost while its encrypted database remains.
+
+**Status:** Active.
+
+**Sources:** `src/modules/catalog/server/repositories/master-key.ts`, `lib/master-key.test.ts`, `lib/server-access.test.ts`.

@@ -45,7 +45,7 @@ The UI registers a navigation slot and a pending-interaction renderer; both use 
 
 ## Building blocks
 
-- **Plugin server** — data access, AES-256-GCM encryption, schema migration, seven RPC handlers, five agent tools, and the CLI command group (`server.ts:152-212`, `server.ts:562-959`, `server.ts:1046-1087`).
+- **Plugin server** — data access, AES-256-GCM encryption, schema migration, twelve RPC handlers (6 catalog + `journal_list` + 5 lock), five agent tools, and the CLI command group.
 - **Plugin app** — catalog navigation page, credential forms, and request-interaction renderer (`app.tsx:408-892`, `app.tsx:894-1028`, `app.tsx:1030-1041`).
 - **Shared contracts** — the RPC contract and request/response validation schemas (`contracts.ts:4-70`, `server.ts:56-128`).
 - **Credential model** — kind validation, structured access schemas, packing, masking, and display transforms (`kinds.ts:3-42`, `kinds.ts:57-78`, `kinds.ts:150-220`).
@@ -78,7 +78,6 @@ The RPC handler calls `saveVariable`, which normalizes the name, packs and valid
 | Edit | Operator selects a named row. | Fetches full value/access then populates form; lookup failure is reported (`app.tsx:444-453`). |
 | Save | Name trims to non-empty. | Saves selected kind; success closes and refreshes, RPC failure is reported (`app.tsx:455-477`). |
 | Empty-name save | Name trims to empty. | The Save button is disabled; if the handler runs, it returns before setting pending state or calling `env_save` (`app.tsx:455-469`, `app.tsx:802-805`). |
-| Machine import | Operator triggers sync. | Refreshes after success; on failure reports the error and clears its pending state (`app.tsx:426-436`). |
 
 ### `EnvCatalogRequestInteraction`
 
@@ -100,14 +99,15 @@ This renderer validates pending-interaction payloads and creates form state once
 ### `plugin` startup
 
 1. Logs startup, chooses `bb.server.experimental_dataDir` or falls back to `$HOME/.bb` (and `~/.bb` if `HOME` is unset), then creates `plugins/env-catalog` recursively (`server.ts:152-160`).
-2. Reads `master.key` if present. A 32-byte key is reused; a key of another length is replaced with 32 random bytes. If absent, a random 32-byte key is created. New writes request mode `0600` (`server.ts:162-173`).
+2. Loads `master.key` through the fail-closed guard in `src/modules/catalog/server/repositories/master-key.ts`. A 32-byte key is reused unchanged; an absent file is created (32 random bytes, mode `0600`, flag `wx`). An existing key of another length, or an unreadable path, stops startup and is never overwritten.
 3. Obtains the database through `bb.storage.database()` and migrates in the `env_variables` table and service index (`server.ts:199-212`).
 4. Checks the migrated columns and adds `kind TEXT NOT NULL DEFAULT 'secret'` only when the column is missing (`server.ts:214-221`).
 
 | Startup condition | Outcome / failure |
 |---|---|
 | `experimental_dataDir` is set | Uses that path as the BB data directory (`server.ts:155-159`). |
-| Key absent or wrong length | Generates and writes a replacement key; an existing encrypted catalog then has no matching key if the old key was wrong length (`server.ts:162-172`). |
+| Key absent | Generates and writes a new 32-byte key with mode `0600` and flag `wx`; a concurrent creation is re-read and validated. |
+| Key has wrong length | Logs path and length, throws `MasterKeyError`, leaves the file untouched, and startup fails closed. |
 | Key is exactly 32 bytes | Loads and reuses it (`server.ts:162-169`). |
 | Database lacks `kind` | Adds the column with legacy rows defaulted to `secret` (`server.ts:214-221`). |
 | Directory, key-file, storage, or migration operation throws | Startup code has no local catch around these operations, so the error escapes plugin initialization (`server.ts:152-221`). |
@@ -126,7 +126,6 @@ This renderer validates pending-interaction payloads and creates form state once
 
 **Failures:** RPC or CLI errors propagate from validation and storage operations; the UI catches request errors and places the message in page state (`app.tsx:373-375`, `app.tsx:455-477`). A declined secure request returns a cancelled result without saving (`server.ts:942-949`).
 
-<!-- lane-pilot:backlinks -->
 ## Referenced by
 
 - [Env Catalog Overview](overview.md)

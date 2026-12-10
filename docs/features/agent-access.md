@@ -65,7 +65,6 @@ The complete tool and command reference is in [API](../api.md). Agent instructio
 
 See also [secure requests](secure-requests.md), [catalog management](catalog-management.md), and [API](../api.md).
 
-<!-- lane-pilot:backlinks -->
 ## Referenced by
 
 - [Env Catalog API and Commands](../api.md)

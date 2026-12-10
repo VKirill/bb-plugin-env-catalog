@@ -42,7 +42,7 @@ The package has no `test` script and the code map reports no tests; `npm run che
 
 Install the built plugin through the BB plugin manager. The repository manifest declares `server.ts`, `app.tsx`, `skills/`, plugin name, icon, and host version requirements; it does not define a standalone plugin-install command (`package.json:4-18`).
 
-No environment variable is required to configure encryption. At plugin startup the server uses BB `experimental_dataDir`, falling back to `~/.bb`, then creates `plugins/env-catalog/master.key` and the SQLite schema (`server.ts:155-173`, `server.ts:199-221`). The host-owned BB storage API supplies the plugin database (`server.ts:199-212`).
+No environment variable is required to configure encryption. At plugin startup the server uses BB `experimental_dataDir`, falling back to `~/.bb`, then loads or creates `plugins/env-catalog/master.key` and the SQLite schema. Creation happens only when the key file is absent; a wrong-length or unreadable key stops startup without being overwritten (see [Gotchas](gotchas.md)).
 
 ## Verify
 
@@ -58,9 +58,8 @@ Disable or remove the plugin through the BB plugin manager. The repository defin
 
 - **`bb plugin build` is unavailable:** install or invoke the BB plugin CLI in the build environment; the npm script delegates directly to it (`package.json:71`).
 - **Typecheck errors:** run `npm run typecheck` and review the configured `tsconfig.json` include set (`package.json:70`, `tsconfig.json:16-22`).
-- **Stored credentials fail to decrypt after startup:** inspect the plugin `master.key`; replacing a key with the wrong length generates a new key, which cannot decrypt old rows ([Gotchas](gotchas.md), `server.ts:162-172`).
+- **Stored credentials fail to decrypt after startup:** inspect the plugin `master.key`; startup now fails closed on a wrong-length key instead of replacing it, so restore the matching 32-byte key that belongs with the catalog database ([Gotchas](gotchas.md)).
 
-<!-- lane-pilot:backlinks -->
 ## Referenced by
 
 - [Env Catalog Overview](overview.md)

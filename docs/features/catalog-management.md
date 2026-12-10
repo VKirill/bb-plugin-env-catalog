@@ -109,7 +109,6 @@ See [API](../api.md) for RPC and CLI request details.
 
 Related capabilities: [agent access](agent-access.md), [secure requests](secure-requests.md), and [import/export](import-export.md).
 
-<!-- lane-pilot:backlinks -->
 ## Referenced by
 
 - [Env Catalog API and Commands](../api.md)

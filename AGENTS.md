@@ -17,7 +17,7 @@
 ## Tech Stack
 
 - **Programming language:** TypeScript (ESM, strict) + React 19 JSX
-- **Framework:** BB Plugin SDK `@get-bb/plugin-sdk` `0.4.87` (server, app, storage, tools, CLI, realtime)
+- **Framework:** BB Plugin SDK `@get-bb/plugin-sdk` `0.6.216` (server, app, storage, tools, CLI, realtime)
 - **Database:** SQLite via `bb.storage.database()` (`better-sqlite3`)
 - **Crypto:** `node:crypto` AES-256-GCM with `<dataDir>/plugins/env-catalog/master.key`
 - **Testing:** Node built-in test runner (`node --test` + `--experimental-strip-types`)
@@ -94,7 +94,7 @@ Production installs on the live BB hub come from GitHub only (`bb plugin install
 - Never combine shell commands with `&&`, `||`, or `;` — execute each command as a separate call.
   - Wrong: `git checkout main && git pull`
   - Right: First `git checkout main`, then `git pull origin main`
-- **Master key fragility:** if `master.key` is not exactly 32 bytes, startup generates a replacement and old ciphertext becomes undecryptable — never touch production key files.
+- **Master key guard:** if `master.key` exists and is not exactly 32 bytes, startup fails closed with `MasterKeyError` and leaves the file untouched — never overwrite it silently. Restore the matching key from backup or remove the file intentionally, knowing old ciphertext becomes undecryptable.
 - **Journal privacy:** journal entries must never contain secret values, passwords, or private keys (enforced by `lib/server-access.test.ts`).
 - **Name validation skew:** request schemas (`contracts.ts`) require `^[A-Za-z_][A-Za-z0-9_]*$`, while `env_save` only trims non-empty names — prefer valid env-var names everywhere.
 - **`.env` vs JSON transfer:** `.env` flattens `ftp`/`ssh`/`login` to `secret`; JSON preserves structure. Export output contains plaintext.

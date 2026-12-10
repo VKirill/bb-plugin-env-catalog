@@ -75,7 +75,6 @@ See [API](../api.md) for schemas and [Agent access](agent-access.md) for the too
 - The form response schema accepts either a `values` map or an `entries` array; server persistence prefers a non-empty entries array (`contracts.ts:52-66`, `server.ts:831-859`).
 - Cancellation is a normal outcome shape, not a saved empty value (`server.ts:942-951`).
 
-<!-- lane-pilot:backlinks -->
 ## Referenced by
 
 - [Env Catalog API and Commands](../api.md)

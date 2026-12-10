@@ -20,7 +20,7 @@ TL;DR: Since 0.3.3 every consumer reads the same way, with no grant and no calle
 | --- | --- | --- |
 | Any agent: `env_get` tool | any | tool call, value at once; journalled |
 | Any agent shell: `bb env-catalog get NAME --raw [--purpose text]` | any | CLI, value at once; journalled when the session carries a thread id |
-| Skill `blender-video` `scripts/cloud/cloud_render.py` (vast.ai render, used by `physics-shorts`) | `VASTAI_API_KEY` | was the file `~/.config/vastai/key` (a workaround from thread `thr_dd8uu64wwz`); `bb env-catalog get` works directly now (patch in `tmp/vastai-key-from-env-catalog.patch`) |
+| Skill `blender-video` `scripts/cloud/cloud_render.py` (vast.ai render, used by `physics-shorts`) | `VASTAI_API_KEY` | was the file `~/.config/vastai/key` (a workaround from thread `thr_dd8uu64wwz`); `bb env-catalog get` works directly now |
 | Skill `blender-video` `scripts/cloud/build_image.sh` | `DOCKERHUB_TOKEN` | `bb env-catalog get --raw` piped to `docker login` |
 | Skill `blender-video` `scripts/painted/fal_edit.py`, `scripts/assets/meshy.py` | `FAL_KEY` | `subprocess bb env-catalog get --raw` |
 | Skill `selfystudio` photo pipeline (`tools/photo-pipeline/lib/env.mjs`, `ss-photo.mjs`) | provider keys by name | `process.env`, then `bb env-catalog get --raw` |

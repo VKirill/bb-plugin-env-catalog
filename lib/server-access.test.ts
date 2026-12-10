@@ -2,7 +2,7 @@
 // grant, no form and no wait; every action lands in the issuance journal, never with the value.
 // (The SDK's fake host needs cron-parser, which this repo does not install.)
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -11,18 +11,30 @@ import plugin from "../server.ts";
 
 type Handler = (input: any, ctx?: any) => Promise<any>;
 
-async function boot() {
+async function boot(opts: { dataDir?: string; db?: Database.Database; keyBytes?: Buffer } = {}) {
   const handlers = new Map<string, Handler>();
   const tools = new Map<string, (input: any, ctx: any) => Promise<string>>();
   const registered: Array<{ name: string; description: string; parameters: unknown }> = [];
   let cli: { run: (argv: string[], ctx: any) => Promise<any> } | undefined;
   let instructions = "";
   const forms: unknown[] = [];
-  const db = new Database(":memory:");
+  const logs: { info: string[]; warn: string[]; error: string[] } = { info: [], warn: [], error: [] };
+  const dataDir = opts.dataDir ?? mkdtempSync(join(tmpdir(), "ec-test-"));
+  if (opts.keyBytes) {
+    const keyDir = join(dataDir, "plugins", "env-catalog");
+    mkdirSync(keyDir, { recursive: true });
+    writeFileSync(join(keyDir, "master.key"), opts.keyBytes);
+  }
+  const db = opts.db ?? new Database(":memory:");
   const bb: any = {
     pluginId: "env-catalog",
-    log: { info() {}, warn() {}, error() {}, debug() {} },
-    server: { experimental_dataDir: mkdtempSync(join(tmpdir(), "ec-test-")) },
+    log: {
+      info: (m: string) => logs.info.push(String(m)),
+      warn: (m: string) => logs.warn.push(String(m)),
+      error: (m: string) => logs.error.push(String(m)),
+      debug() {},
+    },
+    server: { experimental_dataDir: dataDir },
     storage: {
       database: () => db,
       migrate: (d: Database.Database, statements: string[]) => statements.forEach((s) => d.exec(s)),
@@ -50,7 +62,7 @@ async function boot() {
   await call("env_save", { name: "VASTAI_API_KEY", value: "sekret-value-1" });
   const tick = () => new Promise((r) => setTimeout(r, 20));
   const agentCtx = (threadId = "thr_a") => ({ threadId, projectId: "proj_1", signal: new AbortController().signal });
-  return { call, tools, registered, cli: () => cli!, forms, tick, agentCtx, instructions: () => instructions, handlers };
+  return { call, tools, registered, cli: () => cli!, forms, tick, agentCtx, instructions: () => instructions, handlers, logs, dataDir, db };
 }
 
 const parse = (s: string) => JSON.parse(s);
@@ -196,4 +208,52 @@ test("setting, changing and removing the page lock is journalled, never with the
   assert.deepEqual(seen, ["lock-set/page", "lock-changed/page", "lock-removed/page", "lock-set/page", "lock-removed/cli"]);
   assert.equal(entries[0].threadId, "thr_shell");
   assert.doesNotMatch(JSON.stringify(entries), /4821|735190|112233/);
+});
+
+test("a corrupted master.key rejects startup and is left unmodified on disk", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "ec-test-"));
+  const corrupt = Buffer.alloc(10, 9);
+  const keyPath = join(dataDir, "plugins", "env-catalog", "master.key");
+  await assert.rejects(boot({ dataDir, keyBytes: corrupt }), /Invalid master\.key.*expected 32 bytes/s);
+  assert.deepEqual(readFileSync(keyPath), corrupt);
+});
+
+test("a valid master.key decrypts records saved before a reload", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "ec-test-"));
+  const dbPath = join(dataDir, "catalog.db");
+  const keyBytes = Buffer.alloc(32, 5);
+  const first = await boot({ dataDir, db: new Database(dbPath), keyBytes });
+  await first.call("env_save", { name: "RELOAD_KEY", value: "reload-secret-1" });
+  first.db.close();
+  const second = await boot({ dataDir, db: new Database(dbPath), keyBytes });
+  assert.equal((await second.call("env_get_value", { name: "RELOAD_KEY" })).value, "reload-secret-1");
+  assert.deepEqual(readFileSync(join(dataDir, "plugins", "env-catalog", "master.key")), keyBytes);
+  assert.doesNotMatch(second.logs.info.join("\n"), /reload-secret-1/);
+  second.db.close();
+});
+
+test("env_request passes presentation and a secret-free describeSubmission to requestInput", async () => {
+  const h = await boot();
+  void h.tools.get("env_request")!({ name: "REQ_KEY", kind: "secret" }, h.agentCtx());
+  await h.tick();
+  assert.equal(h.forms.length, 1);
+  const form = h.forms[0] as any;
+  assert.equal(form.presentation.icon.glyph, "Lock");
+  assert.match(form.presentation.label.pending, /Waiting for/);
+  assert.match(form.presentation.label.completed, /Submitted/);
+  assert.equal(typeof form.describeSubmission, "function");
+  const cases: Array<[unknown, string[]]> = [
+    [{ entries: [{ name: "REQ_KEY", kind: "secret", value: "topsecret-123" }] }, ["REQ_KEY", "secret"]],
+    [{ entries: [{ name: "FTP_X", kind: "ftp", access: { host: "ftp.example", password: "ftp-pass-xyz" } }] }, ["FTP_X", "ftp"]],
+    [{ entries: [{ name: "SSH_X", kind: "ssh", access: { privateKey: "PRIVATE-KEY-MATERIAL" } }] }, ["SSH_X", "ssh"]],
+    [{ values: { LOGIN_X: "login-pass-xyz" } }, ["LOGIN_X"]],
+  ];
+  for (const [payload, expected] of cases) {
+    const described = await form.describeSubmission(payload);
+    const serialized = JSON.stringify(described);
+    for (const needle of expected) assert.match(serialized, new RegExp(needle));
+    assert.doesNotMatch(serialized, /topsecret-123|ftp-pass-xyz|ftp\.example|PRIVATE-KEY-MATERIAL|login-pass-xyz/);
+    assert.equal((described.payload as any).names.length >= 1, true);
+    assert.doesNotMatch(JSON.stringify(described.payload), /topsecret|pass|PRIVATE|example/);
+  }
 });

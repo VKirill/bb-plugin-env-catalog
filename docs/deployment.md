@@ -58,7 +58,7 @@ Disable or remove the plugin through the BB plugin manager. The repository defin
 
 - **`bb plugin build` is unavailable:** install or invoke the BB plugin CLI in the build environment; the npm script delegates directly to it (`package.json:71`).
 - **Typecheck errors:** run `npm run typecheck` and review the configured `tsconfig.json` include set (`package.json:70`, `tsconfig.json:16-22`).
-- **Stored credentials fail to decrypt after startup:** inspect the plugin `master.key`; startup now fails closed on a wrong-length key instead of replacing it, so restore the matching 32-byte key that belongs with the catalog database ([Gotchas](gotchas.md)).
+- **Stored credentials fail to decrypt after startup:** inspect the plugin `master.key`; startup now fails closed on a wrong-length key instead of replacing it, so restore the matching 32-byte key that belongs with the catalog database. When you retire or replace a key, stop the plugin and also move leftover `.master.key.*.tmp` files to the Trash: after a crash they can hold a second link to the old key ([Gotchas](gotchas.md)).
 
 ## Referenced by
 

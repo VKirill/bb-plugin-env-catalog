@@ -99,7 +99,7 @@ This renderer validates pending-interaction payloads and creates form state once
 ### `plugin` startup
 
 1. Logs startup, chooses `bb.server.experimental_dataDir` or falls back to `$HOME/.bb` (and `~/.bb` if `HOME` is unset), then creates `plugins/env-catalog` recursively (`server.ts:152-160`).
-2. Loads `master.key` through the fail-closed guard in `src/modules/catalog/server/repositories/master-key.ts`. A 32-byte key is reused unchanged; an absent file is created atomically (32 random bytes, mode `0600`, written and fsynced to a temp file, then published with a no-replace `link()`). An existing key of another length, or an unreadable path, stops startup and is never overwritten.
+2. Loads `master.key` through the fail-closed guard in `src/modules/catalog/server/repositories/master-key.ts`. A 32-byte key is reused unchanged; an absent file is created atomically (32 random bytes, mode `0600`, written and fsynced to a temp file, then published with a no-replace `link()`). An existing key of another length, a path that is not a regular file (checked on a non-blocking open descriptor, so a named pipe cannot hang startup), or an unreadable path stops startup and is never overwritten.
 3. Obtains the database through `bb.storage.database()` and migrates in the `env_variables` table and service index (`server.ts:199-212`).
 4. Checks the migrated columns and adds `kind TEXT NOT NULL DEFAULT 'secret'` only when the column is missing (`server.ts:214-221`).
 

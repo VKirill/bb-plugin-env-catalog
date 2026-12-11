@@ -21,11 +21,13 @@ TL;DR: Credential handling has sharp edges around a fail-closed master key, `.en
 
 ### A malformed-length master key stops startup; it is never replaced
 
-**Problem:** If `master.key` exists but is not exactly 32 bytes, startup logs the path and length and throws `MasterKeyError` without touching the file (`src/modules/catalog/server/repositories/master-key.ts`).
+**Problem:** If `master.key` exists but is not exactly 32 bytes, startup logs the path and length and throws `MasterKeyError` without touching the file (`src/modules/catalog/server/repositories/master-key.ts`). The same happens when the path is not a regular file (a directory, named pipe, socket or device): the file is opened without blocking and its type and size are checked on the open descriptor before any key bytes are read, so a named pipe cannot hang startup.
 
 **Risk:** The plugin stays down until an operator restores the matching 32-byte key. A silent replacement would be worse: existing AES-GCM ciphertext could never be decrypted with the new key.
 
 **Workaround:** Preserve the valid key file with the catalog database; restore the matching key before starting the plugin. Remove a wrong-length file only intentionally, knowing all records encrypted with it become unreadable without the original key.
+
+**Key replacement checklist:** with the plugin stopped, also look for leftover `.master.key.*.tmp` files in `<dataDir>/plugins/env-catalog/`. Key creation writes the key to such a temp file and links it to `master.key`; if the process crashed right after the link, the temp name is a second link to the same key and keeps it readable after `master.key` is removed or replaced. Move any such file to the Trash together with the retired key.
 
 ### Export output contains decrypted credentials
 

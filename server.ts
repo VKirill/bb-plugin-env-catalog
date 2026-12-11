@@ -961,7 +961,8 @@ export default async function plugin(bb: BbPluginApi) {
         presentation: {
           label: {
             pending: `Waiting for ${options.fields.length} credential${options.fields.length === 1 ? "" : "s"}`,
-            completed: `Submitted ${options.fields.length} credential${options.fields.length === 1 ? "" : "s"}`,
+            // No count: this fallback is shown even when the form came back empty or rejected.
+            completed: "Env Catalog form submitted",
           },
           icon: { glyph: "Lock" },
         },
@@ -1040,6 +1041,27 @@ export default async function plugin(bb: BbPluginApi) {
     return { outcome: "submitted", payload: parsed.data };
   }
 
+  /**
+   * Map a catalog write error to text that is safe for the journal, agent output and CLI output.
+   * Only fixed validation phrases from kinds.ts and an error code are kept; any other exception
+   * text (which could echo submitted data) is replaced by a generic reason.
+   */
+  function safeWriteFailureReason(err: unknown): string {
+    const message = err instanceof Error ? err.message : "";
+    const known = [
+      /^Secret value cannot be empty$/,
+      /^Secret value cannot exceed \d+ bytes$/,
+      /^Credential cannot exceed \d+ bytes$/,
+      /^Login needs a URL or host$/,
+    ];
+    if (known.some((re) => re.test(message))) return message;
+    const invalidFields = /^(Invalid (?:FTP|SSH|login) fields)/.exec(message);
+    if (invalidFields) return invalidFields[1];
+    const code = (err as { code?: unknown } | null)?.code;
+    if (typeof code === "string" && /^[A-Z0-9_]{1,64}$/.test(code)) return `storage error ${code}`;
+    return "catalog write failed";
+  }
+
   type PersistResult = {
     saved: string[];
     failed: { name: string; error: string } | null;
@@ -1094,11 +1116,12 @@ export default async function plugin(bb: BbPluginApi) {
       try {
         written = writeVariableRow(write);
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
+        // Never pass the raw exception text on: return and log only a known safe reason.
+        const reason = safeWriteFailureReason(err);
         bb.log.warn(
-          `Env Catalog: catalog write failed for requested '${write.name}' after ${saved.length} saved (values never logged): ${message}`,
+          `Env Catalog: catalog write failed for requested '${write.name}' after ${saved.length} saved (values never logged): ${reason}`,
         );
-        return { saved, failed: { name: write.name, error: message }, rejected: null };
+        return { saved, failed: { name: write.name, error: reason }, rejected: null };
       }
       // The row is stored, so it counts as saved whatever happens to the notification below.
       saved.push(written.name);

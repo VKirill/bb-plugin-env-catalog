@@ -248,7 +248,7 @@ test("env_request passes presentation and a secret-free describeSubmission to re
   const form = h.forms[0] as any;
   assert.equal(form.presentation.icon.glyph, "Lock");
   assert.match(form.presentation.label.pending, /Waiting for/);
-  assert.match(form.presentation.label.completed, /Submitted/);
+  assert.equal(form.presentation.label.completed, "Env Catalog form submitted");
   assert.equal(typeof form.describeSubmission, "function");
   const cases: Array<[unknown, string[]]> = [
     [{ entries: [{ name: "REQ_KEY", kind: "secret", value: "topsecret-123" }] }, ["REQ_KEY", "secret"]],
@@ -316,11 +316,16 @@ test("env_request reports nothing as saved when the catalog write fails", async 
   for (const name of ["REQ_FAIL_A", "REQ_FAIL_B"]) await assert.rejects(h.call("env_get_value", { name }));
   assert.match(h.logs.warn.join("\n"), /catalog write failed for requested 'REQ_FAIL_A'/);
   assert.doesNotMatch([...h.logs.info, ...h.logs.warn, ...h.logs.error].join("\n"), /fail-secret/);
+  // Raw exception text never leaves the plugin: only a fixed reason or an error code.
+  assert.match(out.error, /^(storage error [A-Z0-9_]+|catalog write failed)$/);
+  assert.doesNotMatch(JSON.stringify(out), /disk is full/);
+  assert.doesNotMatch([...h.logs.info, ...h.logs.warn, ...h.logs.error].join("\n"), /disk is full/);
 
   // The CLI request path fails the same way instead of printing "Saved".
   const res = await h.cli().run(["request", "REQ_FAIL_A", "--thread", "thr_cli"], { threadId: "thr_cli", signal: new AbortController().signal });
   assert.notEqual(res.exitCode, 0);
   assert.doesNotMatch(`${res.stdout ?? ""}`, /Saved/);
+  assert.doesNotMatch(`${res.stdout ?? ""}${res.stderr ?? ""}`, /disk is full/);
 });
 
 test("env_request reports a credential as saved only after its catalog write succeeded", async () => {

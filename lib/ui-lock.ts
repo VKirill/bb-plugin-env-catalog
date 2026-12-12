@@ -95,6 +95,7 @@ export function createUiLock(
   db: Database.Database,
   config: () => LockConfig,
   now: () => number = Date.now,
+  beforeClear: () => void = () => {},
 ) {
   const sessions = new Map<string, number>();
 
@@ -148,8 +149,8 @@ export function createUiLock(
   let queue: Promise<unknown> = Promise.resolve();
 
   /** One check at a time, so parallel guesses cannot pass the attempt limit. */
-  function verify(passcode: string): Promise<void> {
-    const run = queue.then(() => verifyNow(passcode));
+  function exclusive<T>(job: () => Promise<T>): Promise<T> {
+    const run = queue.then(job);
     queue = run.catch(() => undefined);
     return run;
   }
@@ -191,6 +192,7 @@ export function createUiLock(
   }
 
   function clear(): void {
+    beforeClear();
     db.prepare("DELETE FROM env_ui_lock WHERE id = 1").run();
     sessions.clear();
     saveAttempts(0, 0);
@@ -218,8 +220,10 @@ export function createUiLock(
     },
 
     async unlock(passcode: string): Promise<string> {
-      await verify(passcode);
-      return openSession();
+      return exclusive(async () => {
+        await verifyNow(passcode);
+        return openSession();
+      });
     },
 
     lock(token: string | null): void {
@@ -234,18 +238,22 @@ export function createUiLock(
       const { kind } = config();
       const problem = passcodeProblemText(kind, next);
       if (problem) throw new UiLockError(problem);
-      if (enabled()) await verify(current ?? "");
-      await writePasscode(kind, next);
-      sessions.clear();
-      return openSession();
+      return exclusive(async () => {
+        if (enabled()) await verifyNow(current ?? "");
+        await writePasscode(kind, next);
+        sessions.clear();
+        return openSession();
+      });
     },
 
     async disable(current: string): Promise<void> {
-      await verify(current);
-      clear();
+      await exclusive(async () => {
+        await verifyNow(current);
+        clear();
+      });
     },
 
-    /** Recovery from a shell on the host: the CLI can already read every entry. */
+    /** Recovery is only available when no protected entry depends on the lock. */
     reset(): boolean {
       const was = enabled();
       clear();

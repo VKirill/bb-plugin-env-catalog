@@ -15,7 +15,7 @@ sources:
 
 # Page Lock (PIN or Password)
 
-TL;DR: The owner can set an optional PIN or password for the Env Catalog page. When it is set, the page shows a lock screen, and the server refuses each page RPC that does not have a live unlock token. Agents, the CLI and other plugins are not affected (decision 008).
+TL;DR: The owner can set an optional PIN or password for the Env Catalog page. When it is set, the page shows a lock screen, and the server refuses each page RPC that does not have a live unlock token. The exception for agents, CLI and plugins applies only to ordinary records. See [per-entry policy](agent-access.md).
 
 ## Use
 
@@ -53,19 +53,19 @@ Run this command on a machine that is enrolled in the BB server:
 bb env-catalog lock reset
 ```
 
-`bb env-catalog lock status` shows if a PIN is set. The CLI can already read and export every entry, so a reset from the CLI does not decrease the protection. The reset is written to the issuance journal (`lock-removed`, via `cli`, with the thread of the shell if any), so a silent reset by an agent still leaves a trace.
+`bb env-catalog lock status` shows if a PIN is set. Both removal and reset are blocked while strict or protected entries exist. Keep the password in an independent password manager. The reset is written to the issuance journal (`lock-removed`, via `cli`, with the thread of the shell if any), so a silent reset by an agent still leaves a trace.
 
 ## What the lock protects
 
 The lock gates these page RPCs: `env_list`, `env_get_value`, `env_save`, `env_delete`, `env_export`, `env_import`, `journal_list`. Each call must send `unlockToken`.
 
-The lock does not gate these paths:
+For ordinary entries, the lock does not gate these paths:
 
 - the agent tools (`env_get`, `env_set`, `env_delete`, `env_list`, `env_request`),
 - the CLI (`bb env-catalog get`, `export`, and the other commands),
 - RPC calls from other plugins (`bb.sdk.plugins.callRpc`, caller kind `plugin`; the host verifies this kind).
 
-Thus a person who can start a BB thread can still ask an agent for a value. The lock stops one-click reveal, copy and export on the page, for example on a shared or unattended screen.
+Thus a person who can start a BB thread can still ask an agent for an ordinary value. The lock stops one-click reveal, copy and export on the page, for example on a shared or unattended screen.
 
 ## Server design
 

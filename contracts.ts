@@ -20,6 +20,7 @@ export const envRequestFieldSchema = z.object({
 export type EnvRequestField = z.infer<typeof envRequestFieldSchema>;
 
 export const envRequestPayloadSchema = z.object({
+  protectedByDefault: z.boolean().optional(),
   purpose: z.string().nullable().optional(),
   fields: z.array(envRequestFieldSchema).min(1, "At least one variable must be requested"),
 });

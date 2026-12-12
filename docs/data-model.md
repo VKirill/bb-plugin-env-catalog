@@ -43,7 +43,7 @@ Stores one credential per name. `saveVariable` performs `INSERT OR REPLACE`; it 
 | Field | Key / nullability | Meaning |
 |---|---|---|
 | `name` | Primary key, non-null | Caller-supplied credential identifier; trimmed before save. Secure request forms constrain it to environment-variable syntax; ordinary save does not (`server.ts:321-323`, `contracts.ts:4-12`). |
-| `encrypted_value` | Non-null | Base64 text arranged as `IV:authentication-tag:ciphertext`. Decrypted content is either the plain secret or JSON packing structured `kind` and `access` (`server.ts:175-196`, `kinds.ts:57-78`). |
+| `encrypted_value` | Non-null | Base64 text arranged as `IV:authentication-tag:ciphertext`. Restricted entries prepend `!ec1:mode:operation:` (`-` for owner-only). The prefix and name are authenticated as AES-GCM additional data. Decrypted content is either the plain secret or JSON packing structured `kind` and `access` (`server.ts:175-196`, `kinds.ts:57-78`). |
 | `description` | Nullable | Optional operator note; trimmed, with empty strings stored as SQL `NULL` (`server.ts:341-350`). |
 | `service` | Nullable; indexed | Optional service label; if absent, a name/kind heuristic supplies a label for recognized names (`server.ts:132-150`, `server.ts:341-350`, `server.ts:211`). |
 | `tags` | Nullable | Optional string array serialized as JSON text; malformed JSON reads as no tags (`server.ts:234-242`, `server.ts:325-326`). |
@@ -53,7 +53,7 @@ Stores one credential per name. `saveVariable` performs `INSERT OR REPLACE`; it 
 
 ### `env_issuance_journal`
 
-Passive trace of agent reads, saves and deletes (never a value): time, name, outcome (`issued` / `saved` / `deleted`; 0.3.2 rows may also hold `denied` / `timeout` / `cancelled`; since 0.4.0 also `lock-set` / `lock-changed` / `lock-removed` under the name `(page lock)`, never with the passcode), how (`tool` / `cli` / `page`), thread and project ids and names, the agent's optional purpose. See [Issuance Journal](features/issuance-journal.md). `env_grants` and `env_grant_requests` are left over from 0.3.2, empty and unused.
+Passive trace of agent reads, saves and deletes (never a value): time, name, outcome (`issued` / `saved` / `deleted`; broker calls use `used` / `denied` / `failed` with the fixed action as purpose; 0.3.2 rows may also hold `denied` / `timeout` / `cancelled`; since 0.4.0 also `lock-set` / `lock-changed` / `lock-removed` under the name `(page lock)`, never with the passcode), how (`tool` / `cli` / `page`), thread and project ids and names, the agent's optional purpose. See [Issuance Journal](features/issuance-journal.md). `env_grants` and `env_grant_requests` are left over from 0.3.2, empty and unused.
 
 ### `env_ui_lock` (0.4.0)
 

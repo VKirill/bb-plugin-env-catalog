@@ -8,6 +8,13 @@ The plugin includes a credential management page and a masked in-thread form for
 
 The interface has English and Russian text and follows BB's document language (`i18n.ts:1-4`, `i18n.ts:83-86`, `i18n.ts:167-182`; [catalog management](docs/features/catalog-management.md)).
 
+## Keeping keys out of tool results
+
+Set a page PIN or password, edit a key and select **Strict**. Choose one approved action, or leave it owner-only. **Protected** also enables the corresponding fixed CLI command. Legacy records remain **Ordinary** until changed.
+
+> [!WARNING]
+> Ordinary reads and exports are plaintext. Protect each copy of a key. The catalog cannot filter unrelated model inputs, previously sent messages, or processes with access to server storage. [Access modes and limits](docs/features/agent-access.md).
+
 ## Quick start for contributors
 
 ```bash

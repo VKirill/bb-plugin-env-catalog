@@ -1,4 +1,7 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import "./app.css";
+import { HugeiconsIcon } from "@hugeicons/react";
+import { Key01Icon } from "@hugeicons/core-free-icons";
+import { createContext, useId, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import {
   definePluginApp,
@@ -18,7 +21,13 @@ import {
   envRequestPayloadSchema,
   envRequestResponseSchema,
 } from "./contracts.js";
-import { t, type I18nKey } from "./i18n";
+import { t } from "./i18n";
+import type { JournalEntry } from "./lib/journal";
+import { Catalog, emptyFilters } from "./src/modules/catalog/ui/catalog";
+import { Security } from "./src/modules/catalog/ui/security";
+import { Heading, sections, type Section } from "./src/modules/catalog/ui/shared";
+import { Journal } from "./src/modules/journal/ui/journal";
+import { Transfer } from "./src/modules/transfer/ui/transfer";
 import {
   CREDENTIAL_KINDS,
   MAX_SECRET_BYTES,
@@ -40,6 +49,8 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
+import { PolicyFields } from "./src/modules/catalog/ui/policy-fields";
+import { lockRequired, ordinary, restricted, vault, type Policy } from "./src/modules/catalog/models/policy.js";
 
 const ENV_CATALOG_CHANGED = "env-catalog:changed";
 
@@ -168,23 +179,51 @@ function fieldClass(extra = "") {
   );
 }
 
+// Preserve pasted multi-line keys without putting their text in a visible textarea.
+function SecretField({ id, value, change, placeholder }: {
+  id: string; value: string; change: (value: string) => void; placeholder: string;
+}) {
+  const [visible, setVisible] = useState(false);
+  const multiline = /[\r\n]/.test(value);
+  return <div className="ec-value">
+    {visible ? (
+      <textarea id={id} required autoComplete="off" spellCheck={false} rows={4} placeholder={placeholder}
+        value={value} onChange={event => change(event.target.value)} className={fieldClass()} />
+    ) : (
+      <Input id={id} required type="password" autoComplete="new-password" placeholder={placeholder}
+        value={multiline ? "••••••••" : value}
+        onFocus={event => { if (multiline) event.target.select(); }}
+        onPaste={event => {
+          const pasted = event.clipboardData.getData("text");
+          if (multiline || /[\r\n]/.test(pasted)) {
+            event.preventDefault();
+            change(pasted);
+          }
+        }}
+        onChange={event => change(multiline ? "" : event.target.value)} />
+    )}
+    <button type="button" aria-label={t(visible ? "hide" : "reveal")} onClick={() => setVisible(!visible)}>
+      <Icon name={visible ? "EyeOff" : "Eye"} className="size-4" />
+    </button>
+  </div>;
+}
+
 function KindFields({
   form,
   setForm,
   nameLocked,
-  passwordOptional,
 }: {
   form: SecretFormData;
   setForm: (next: SecretFormData) => void;
   nameLocked: boolean;
-  passwordOptional?: boolean;
 }) {
+  const id = useId();
   const set = (patch: Partial<SecretFormData>) => setForm({ ...form, ...patch });
   return (
-    <div className="grid max-h-[60vh] gap-4 overflow-y-auto py-4">
+    <div className="ec-fields grid max-h-[60vh] gap-4 overflow-y-auto py-4">
       <div className="grid gap-1.5">
-        <label className="text-xs font-medium">{t("kind")}</label>
-        <select
+        <label htmlFor={id + "-kind"} className="text-xs font-medium">{t("kind")}</label>
+        <select id={id + "-kind"}
           className={fieldClass()}
           value={form.kind}
           onChange={(e) => {
@@ -204,8 +243,8 @@ function KindFields({
         </select>
       </div>
       <div className="grid gap-1.5">
-        <label className="text-xs font-medium">{t("name")}</label>
-        <Input
+        <label htmlFor={id + "-name"} className="text-xs font-medium">{t("name")}</label>
+        <Input id={id + "-name"}
           required
           placeholder={t("namePlaceholder")}
           value={form.name}
@@ -216,22 +255,15 @@ function KindFields({
       </div>
       {form.kind === "secret" ? (
         <div className="grid gap-1.5">
-          <label className="text-xs font-medium">{t("value")}</label>
-          <textarea
-            required
-            rows={4}
-            placeholder={t("valuePlaceholder")}
-            value={form.value}
-            onChange={(e) => set({ value: e.target.value })}
-            className={fieldClass()}
-          />
+          <label htmlFor={id + "-value"} className="text-xs font-medium">{t("value")}</label>
+          <SecretField id={id + "-value"} value={form.value} change={value => set({ value })} placeholder={t("valuePlaceholder")} />
         </div>
       ) : null}
       {form.kind === "ftp" ? (
         <>
           <div className="grid gap-1.5">
-            <label className="text-xs font-medium">{t("protocol")}</label>
-            <select
+            <label htmlFor={id + "-protocol"} className="text-xs font-medium">{t("protocol")}</label>
+            <select id={id + "-protocol"}
               className={fieldClass()}
               value={form.protocol}
               onChange={(e) => {
@@ -259,11 +291,11 @@ function KindFields({
             <Input required value={form.username} onChange={(e) => set({ username: e.target.value })} />
           </label>
           <label className="grid gap-1.5 text-xs font-medium">
-            {passwordOptional ? t("passwordKeep") : t("password")}
+            {t("password")}
             <Input
               type="password"
               autoComplete="new-password"
-              required={!passwordOptional}
+              required
               value={form.password}
               onChange={(e) => set({ password: e.target.value })}
             />
@@ -296,17 +328,11 @@ function KindFields({
             {t("username")}
             <Input required value={form.username} onChange={(e) => set({ username: e.target.value })} />
           </label>
-          <label className="grid gap-1.5 text-xs font-medium">
-            {t("privateKey")}
-            <textarea
-              required
-              rows={8}
-              placeholder={t("privateKeyPlaceholder")}
-              value={form.privateKey}
-              onChange={(e) => set({ privateKey: e.target.value })}
-              className={fieldClass()}
-            />
-          </label>
+          <div className="grid gap-1.5 text-xs font-medium">
+            <label htmlFor={id + "-key"}>{t("privateKey")}</label>
+            <SecretField id={id + "-key"} value={form.privateKey} change={privateKey => set({ privateKey })}
+              placeholder={t("privateKeyPlaceholder")} />
+          </div>
           <label className="grid gap-1.5 text-xs font-medium">
             {t("passphrase")}
             <Input
@@ -342,11 +368,11 @@ function KindFields({
             <Input required value={form.username} onChange={(e) => set({ username: e.target.value })} />
           </label>
           <label className="grid gap-1.5 text-xs font-medium">
-            {passwordOptional ? t("passwordKeep") : t("password")}
+            {t("password")}
             <Input
               type="password"
               autoComplete="new-password"
-              required={!passwordOptional}
+              required
               value={form.password}
               onChange={(e) => set({ password: e.target.value })}
             />
@@ -370,7 +396,10 @@ function KindFields({
 }
 
 function errorText(cause: unknown): string {
-  return cause instanceof Error ? cause.message : String(cause);
+  const message = cause instanceof Error ? cause.message : String(cause);
+  if (message.includes(lockRequired)) return t("retainLock");
+  if (message.includes(restricted)) return t("accessDenied");
+  return message;
 }
 
 /** A failed PIN check, in the page's language; other errors as the server sent them. */
@@ -743,41 +772,10 @@ function EnvCatalogNavPage() {
   return (
     <LockContext.Provider value={session}>
       <div className="contents" onPointerDownCapture={touch} onKeyDownCapture={touch} onWheelCapture={touch}>
-        <EnvCatalogPage />
+        <EnvCatalogPage key={session.token ?? "unlocked"} />
       </div>
     </LockContext.Provider>
   );
-}
-
-function useEnvCatalog() {
-  const rpc = useCatalogRpc();
-  const [variables, setVariables] = useState<EnvSummary[] | null>(null);
-  const [searchQuery, setSearchQuery] = useState("");
-  const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
-
-  const report = useCallback((cause: unknown) => {
-    setError(cause instanceof Error ? cause.message : String(cause));
-  }, []);
-
-  const refetch = useCallback(() => {
-    rpc
-      .call("env_list", { query: searchQuery.trim() ? searchQuery.trim() : null, kind: null })
-      .then((res) => {
-        setVariables(res.variables);
-        setError(null);
-      })
-      .catch(report)
-      .finally(() => setLoading(false));
-  }, [rpc, searchQuery, report]);
-
-  useEffect(() => {
-    refetch();
-  }, [refetch]);
-
-  useRealtime(ENV_CATALOG_CHANGED, refetch);
-
-  return { rpc, variables, searchQuery, setSearchQuery, error, loading, refetch, report };
 }
 
 function EmptyState({ children }: { children: ReactNode }) {
@@ -792,565 +790,172 @@ function EmptyState({ children }: { children: ReactNode }) {
 }
 
 function EnvCatalogPage() {
-  const { rpc, variables, searchQuery, setSearchQuery, error, loading, refetch, report } = useEnvCatalog();
-  const [kindFilter, setKindFilter] = useState<CredentialKind | "all">("all");
-  const [addModalOpen, setAddModalOpen] = useState(false);
-  const [editingName, setEditingName] = useState<string | null>(null);
-  const [deleteConfirmItem, setDeleteConfirmItem] = useState<string | null>(null);
-  const [importModalOpen, setImportModalOpen] = useState(false);
-  const [exportModalOpen, setExportModalOpen] = useState(false);
-  const [exportContent, setExportContent] = useState("");
-  const [revealed, setRevealed] = useState<Record<string, string>>({});
-  const [revealingNames, setRevealingNames] = useState<Record<string, boolean>>({});
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const [formData, setFormData] = useState<SecretFormData>(blankForm());
-  const [formPending, setFormPending] = useState(false);
-  const [importText, setImportText] = useState("");
-  const [importPending, setImportPending] = useState(false);
-  const [lockSettingsOpen, setLockSettingsOpen] = useState(false);
+  const rpc = useCatalogRpc();
   const lock = useContext(LockContext);
+  const [section, setSection] = useState<Section>("catalog");
+  const [items, setItems] = useState<EnvSummary[] | null>(null);
+  const [events, setEvents] = useState<JournalEntry[]>([]);
+  const [selected, select] = useState("");
+  const [catalogVisit, setCatalogVisit] = useState(0);
+  const [filters, filter] = useState(emptyFilters);
+  const [journalName, setJournalName] = useState("");
+  const [error, setError] = useState("");
+  const [lockSettingsOpen, setLockSettingsOpen] = useState(false);
+  const [deleteConfirmItem, setDeleteConfirmItem] = useState<string | null>(null);
+  const [draft, setDraft] = useState<{
+    editing: boolean; data: SecretFormData; policy: Policy; tags: string[] | null;
+  } | null>(null);
+  const [pending, setPending] = useState(false);
+  const editId = useRef(0);
+  const scroll = useRef<HTMLDivElement>(null);
+  const report = useCallback((cause: unknown) => setError(errorText(cause)), []);
+  const refetch = useCallback(() => {
+    void rpc.call("env_list", {}).then(res => setItems(res.variables)).catch(report);
+  }, [rpc, report]);
+  const refreshJournal = useCallback(() => {
+    void rpc.call("journal_list", { limit: 1000, name: null }).then(res => setEvents(res.entries)).catch(report);
+  }, [rpc, report]);
+  useEffect(refetch, [refetch]);
+  useEffect(refreshJournal, [refreshJournal]);
+  useRealtime(ENV_CATALOG_CHANGED, refetch);
+  useRealtime("env-catalog:journal-changed", refreshJournal);
 
-  const openAddModal = () => {
-    setEditingName(null);
-    setFormData(blankForm());
-    setAddModalOpen(true);
-  };
-
-  const openEditModal = async (name: string) => {
+  function navigate(next: Section, name = "") {
+    editId.current++;
+    setError("");
+    setDraft(null);
+    if (section === "catalog" && next === "catalog") setCatalogVisit(visit => visit + 1);
+    setSection(next);
+    setJournalName(name);
+    if (next === "journal") refreshJournal();
+    scroll.current?.scrollTo(0, 0);
+  }
+  function add() {
+    navigate("catalog");
+    setDraft({ editing: false, data: blankForm(), policy: lock.enabled ? vault : ordinary, tags: null });
+  }
+  async function edit(name: string) {
+    const id = ++editId.current;
     try {
-      const full = await rpc.call("env_get_value", { name });
-      setEditingName(name);
-      setFormData(formFromRecord(full));
-      setAddModalOpen(true);
-    } catch (cause) {
-      report(cause);
-    }
-  };
-
-  const handleSave = async (e: FormEvent) => {
+      const item = await rpc.call("env_get_value", { name });
+      if (editId.current !== id) return;
+      setError("");
+      setDraft({ editing: true, data: formFromRecord(item), policy: item.policy, tags: item.tags ?? null });
+      scroll.current?.scrollTo(0, 0);
+    } catch (cause) { report(cause); }
+  }
+  async function save(e: FormEvent) {
     e.preventDefault();
-    if (!formData.name.trim()) return;
-    setFormPending(true);
+    if (!draft || pending) return;
+    const { data, policy, tags, editing } = draft;
+    const name = data.name.trim();
+    if (!name) return;
+    if (!editing && items?.some(item => item.name === name)) return report(t("duplicate"));
+    setPending(true);
     try {
-      const kind = formData.kind;
+      const secret = data.kind === "secret";
       await rpc.call("env_save", {
-        name: formData.name.trim(),
-        kind,
-        value: kind === "secret" ? formData.value : null,
-        access: accessFromForm(formData),
-        service: formData.service.trim() || null,
-        description: formData.description.trim() || null,
-        tags: null,
+        name, kind: data.kind, value: secret ? data.value : null, access: accessFromForm(data),
+        policy: secret ? policy : { ...policy, operation: null },
+        service: data.service.trim() || null, description: data.description.trim() || null, tags,
       });
-      setAddModalOpen(false);
+      select(name);
+      filter(emptyFilters);
+      navigate(section);
       refetch();
-    } catch (cause) {
-      report(cause);
-    } finally {
-      setFormPending(false);
-    }
-  };
-
-  const handleDelete = async (name: string) => {
+    } catch (cause) { report(cause); } finally { setPending(false); }
+  }
+  async function handleDelete(name: string) {
     try {
       await rpc.call("env_delete", { name });
-      setDeleteConfirmItem(null);
       refetch();
-    } catch (cause) {
-      report(cause);
-    }
-  };
-
-  const toggleReveal = async (name: string) => {
-    if (name in revealed) {
-      setRevealed((prev) => {
-        const copy = { ...prev };
-        delete copy[name];
-        return copy;
-      });
-      return;
-    }
-    setRevealingNames((prev) => ({ ...prev, [name]: true }));
-    try {
-      const full = await rpc.call("env_get_value", { name });
-      setRevealed((prev) => ({ ...prev, [name]: full.reveal }));
-    } catch (cause) {
-      report(cause);
-    } finally {
-      setRevealingNames((prev) => ({ ...prev, [name]: false }));
-    }
-  };
-
-  const copyToClipboard = async (text: string, keyIdentifier: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopiedKey(keyIdentifier);
-      setTimeout(() => setCopiedKey(null), 2000);
-    } catch {
-      report(t("copyFailed"));
-    }
-  };
-
-  const handleExport = async (format: "env" | "json") => {
-    try {
-      const res = await rpc.call("env_export", { format });
-      setExportContent(res.content);
-      setExportModalOpen(true);
-    } catch (cause) {
-      report(cause);
-    }
-  };
-
-  const handleImport = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!importText.trim()) return;
-    setImportPending(true);
-    try {
-      const isJson = importText.trim().startsWith("[");
-      await rpc.call("env_import", {
-        content: importText,
-        format: isJson ? "json" : "env",
-        overwrite: true,
-      });
-      setImportModalOpen(false);
-      setImportText("");
-      refetch();
-    } catch (cause) {
-      report(cause);
-    } finally {
-      setImportPending(false);
-    }
-  };
-
-  const filtered = useMemo(() => {
-    const rows = variables ?? [];
-    if (kindFilter === "all") return rows;
-    return rows.filter((row) => row.kind === kindFilter);
-  }, [variables, kindFilter]);
-
-  const countLabel =
-    filtered.length === 1 ? t("secretCountOne") : t("secretCountMany", { n: filtered.length });
-
-  return (
-    <div className="h-full min-h-0 flex-1 overflow-y-auto bg-background text-foreground">
-      <div className="mx-auto box-border w-full max-w-5xl px-4 pb-12 pt-6 md:px-6">
-        <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
-          <div className="max-w-md">
-            <div className="flex items-center gap-2.5">
-              <h1 className="text-xl font-semibold tracking-tight">{t("title")}</h1>
-              <span className="rounded-full bg-muted px-2.5 py-0.5 text-xs font-medium text-muted-foreground">
-                {countLabel}
-              </span>
+    } catch (cause) { report(cause); } finally { setDeleteConfirmItem(null); }
+  }
+  const lockButton = lock.enabled ? t("lockNow") : t(lock.newKind === "pin" ? "lockSetPin" : "lockSetPassword");
+  return <div className="ec-root">
+    <header className="ec-header">
+      <div className="ec-brand"><span><HugeiconsIcon icon={Key01Icon} size={21} /></span>Env Catalog</div>
+      <button className="ec-btn ec-lock" title={lockButton} aria-label={lockButton}
+        onClick={() => lock.enabled ? lock.relock() : setLockSettingsOpen(true)}>
+        <Icon name="Lock" /><span>{lockButton}</span>
+      </button>
+      {section === "catalog" && !draft && <button className="ec-btn ec-add ec-primary" aria-label={t("add")} onClick={add}><Icon name="Plus" /></button>}
+    </header>
+    <nav aria-label={t("title")} className="ec-nav">
+      {(Object.keys(sections) as Section[]).map(key => (
+        <button key={key} aria-current={section === key ? "page" : undefined} disabled={pending} onClick={() => navigate(key)}>
+          <Icon name={sections[key]} />{t(key)}
+        </button>
+      ))}
+    </nav>
+    <div className="ec-scroll" ref={scroll}>
+      <div className="ec-main">
+        {error && <div role="alert" className="ec-alert">
+          {error}<button aria-label={t("dismiss")} onClick={() => setError("")}><Icon name="X" /></button>
+        </div>}
+        {!items ? <EmptyState>{t("loading")}</EmptyState> : draft ? (
+          <form onSubmit={save} autoComplete="off">
+            <Heading title={t(draft.editing ? "configureTitle" : "addTitle")}
+              hint={t(section) + " / " + (draft.data.name || t("newEntry"))}>
+              <button type="button" className="ec-btn" disabled={pending} onClick={() => navigate(section)}>{t("cancel")}</button>
+              <button type="submit" className="ec-btn ec-primary" disabled={pending || !draft.data.name.trim()}>
+                <Icon name={pending ? "Spinner" : "Check"} />{t("save")}
+              </button>
+            </Heading>
+            <div className="ec-columns ec-editor">
+              <section className="ec-card">
+                <h2>{t("details")}</h2>
+                <KindFields form={draft.data} nameLocked={draft.editing} setForm={data => setDraft({
+                  ...draft, data, policy: data.kind === draft.data.kind ? draft.policy : { ...draft.policy, operation: null },
+                })} />
+                <p>{t("addHint")}</p>
+              </section>
+              <PolicyFields policy={draft.policy} hasLock={lock.enabled} apiKey={draft.data.kind === "secret"}
+                change={policy => setDraft({ ...draft, policy })} />
             </div>
-            <p className="mt-1 text-sm text-muted-foreground">{t("subtitle")}</p>
-          </div>
-
-          <div className="flex w-full shrink-0 flex-col gap-2 sm:ml-auto sm:w-[360px]">
-            <div className={cn("grid w-full gap-2", lock.enabled ? "grid-cols-4" : "grid-cols-3")}>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => handleExport("env")}
-                aria-label={t("export")}
-                className="h-9 w-full px-2 text-xs font-normal"
-              >
-                <Icon name="Download" className="mr-1 size-3.5 shrink-0" />
-                <span>{t("export")}</span>
-              </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => setImportModalOpen(true)}
-                aria-label={t("import")}
-                className="h-9 w-full px-2 text-xs font-normal"
-              >
-                <Icon name="FolderExport" className="mr-1 size-3.5 shrink-0" />
-                <span>{t("import")}</span>
-              </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => setLockSettingsOpen(true)}
-                className="h-9 w-full px-2 text-xs font-normal"
-              >
-                <Icon name="SecurityCheck" className="mr-1 size-3.5 shrink-0" />
-                <span>
-                  {lock.enabled
-                    ? lock.kind === "pin"
-                      ? t("wordPin")
-                      : t("wordPassword")
-                    : lock.newKind === "pin"
-                      ? t("lockSetPin")
-                      : t("lockSetPassword")}
-                </span>
-              </Button>
-              {lock.enabled ? (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={lock.relock}
-                  className="h-9 w-full px-2 text-xs font-normal"
-                >
-                  <Icon name="Lock" className="mr-1 size-3.5 shrink-0" />
-                  <span>{t("lockNow")}</span>
-                </Button>
-              ) : null}
-            </div>
-            <Button size="default" onClick={openAddModal} className="h-9 w-full font-medium shadow-xs">
-              <Icon name="Plus" className="mr-1.5 size-4" />
-              {t("add")}
-            </Button>
-          </div>
-        </div>
-
-        <div className="mt-6 flex flex-col gap-3">
-          <div className="relative flex-1">
-            <Icon name="Search" className="absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
-            <Input
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder={t("searchPlaceholder")}
-              className="h-10 pl-9"
-            />
-          </div>
-          <div className="flex flex-wrap gap-1.5">
-            <Button
-              size="sm"
-              variant={kindFilter === "all" ? "default" : "outline"}
-              className="h-7 px-2.5 text-xs"
-              onClick={() => setKindFilter("all")}
-            >
-              {t("filterAll")}
-            </Button>
-            {CREDENTIAL_KINDS.map((kind) => (
-              <Button
-                key={kind}
-                size="sm"
-                variant={kindFilter === kind ? "default" : "outline"}
-                className="h-7 px-2.5 text-xs"
-                onClick={() => setKindFilter(kind)}
-              >
-                {t(KIND_LABEL[kind])}
-              </Button>
-            ))}
-          </div>
-        </div>
-
-        {error ? (
-          <div
-            role="alert"
-            className="mt-4 rounded-md border border-destructive/30 bg-destructive/10 p-3 text-sm text-destructive"
-          >
-            {error}
-          </div>
-        ) : null}
-
-        <div className="mt-6">
-          {loading && variables === null ? (
-            <EmptyState>{t("loading")}</EmptyState>
-          ) : filtered.length === 0 ? (
-            <EmptyState>
-              {searchQuery ? t("emptySearch", { q: searchQuery }) : t("empty")}
-            </EmptyState>
-          ) : (
-            <div className="overflow-hidden rounded-lg border border-border bg-card shadow-xs">
-              <div className="hidden items-center gap-4 border-b border-border bg-muted/40 px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-muted-foreground md:grid md:grid-cols-[220px_1fr_260px_72px]">
-                <div>{t("colName")}</div>
-                <div>{t("colMeta")}</div>
-                <div>{t("colValue")}</div>
-                <div className="text-right">{t("colActions")}</div>
-              </div>
-              <ul className="divide-y divide-border">
-                {filtered.map((item) => {
-                  const isRevealed = item.name in revealed;
-                  const displayValue = isRevealed ? revealed[item.name] : item.maskedValue;
-                  const isRevealing = Boolean(revealingNames[item.name]);
-                  return (
-                    <li
-                      key={item.name}
-                      className="px-4 py-3 transition-colors hover:bg-muted/20 md:grid md:grid-cols-[220px_1fr_260px_72px] md:items-center md:gap-4"
-                    >
-                      <div className="min-w-0">
-                        <div className="truncate font-mono text-sm font-semibold" title={item.name}>
-                          {item.name}
-                        </div>
-                        <div className="mt-1 flex flex-wrap gap-1">
-                          <span className="inline-block rounded bg-secondary px-1.5 py-0.5 text-[11px] font-medium text-secondary-foreground">
-                            {t(KIND_LABEL[item.kind ?? "secret"])}
-                          </span>
-                          {item.service ? (
-                            <span className="inline-block rounded bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
-                              {item.service}
-                            </span>
-                          ) : null}
-                        </div>
-                      </div>
-                      <div className="mt-1.5 min-w-0 md:mt-0">
-                        {item.description ? (
-                          <p className="line-clamp-2 text-xs text-muted-foreground" title={item.description}>
-                            {item.description}
-                          </p>
-                        ) : (
-                          <span className="text-xs italic text-muted-foreground/50">{t("noDescription")}</span>
-                        )}
-                      </div>
-                      <div className="mt-2 flex items-center justify-between gap-1.5 rounded-md border border-input bg-muted/40 px-2.5 py-1.5 font-mono text-xs md:mt-0">
-                        <span
-                          className={cn(
-                            "min-w-0 flex-1 truncate",
-                            isRevealed ? "select-all font-medium" : "tracking-widest text-muted-foreground",
-                          )}
-                        >
-                          {displayValue || "••••••••"}
-                        </span>
-                        <div className="flex shrink-0 items-center gap-0.5">
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            className="size-7 text-muted-foreground hover:text-foreground"
-                            onClick={() => toggleReveal(item.name)}
-                            disabled={isRevealing}
-                            aria-label={isRevealed ? t("hide") : t("reveal")}
-                          >
-                            <Icon name={isRevealed ? "EyeOff" : "Eye"} className="size-3.5" />
-                          </Button>
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            className={cn(
-                              "size-7 transition-colors",
-                              copiedKey === item.name
-                                ? "text-emerald-500 hover:text-emerald-600"
-                                : "text-muted-foreground hover:text-foreground",
-                            )}
-                            onClick={async () => {
-                              if (isRevealed) {
-                                void copyToClipboard(revealed[item.name], item.name);
-                                return;
-                              }
-                              try {
-                                const full = await rpc.call("env_get_value", { name: item.name });
-                                void copyToClipboard(full.reveal, item.name);
-                              } catch (err) {
-                                report(err);
-                              }
-                            }}
-                            aria-label={t("copy")}
-                          >
-                            <Icon name={copiedKey === item.name ? "Check" : "Copy"} className="size-3.5" />
-                          </Button>
-                        </div>
-                      </div>
-                      <div className="mt-2 flex items-center justify-end gap-1 md:mt-0">
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          className="size-8 text-muted-foreground hover:text-foreground"
-                          onClick={() => openEditModal(item.name)}
-                          aria-label={t("edit")}
-                        >
-                          <Icon name="Edit" className="size-4" />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          className="size-8 text-muted-foreground hover:text-destructive"
-                          onClick={() => setDeleteConfirmItem(item.name)}
-                          aria-label={t("delete")}
-                        >
-                          <Icon name="Trash2" className="size-4" />
-                        </Button>
-                      </div>
-                    </li>
-                  );
-                })}
-              </ul>
-            </div>
-          )}
-          <JournalSection />
-        </div>
+          </form>
+        ) : section === "catalog" ? (
+          <Catalog key={catalogVisit} items={items} events={events} filters={filters} filter={filter} selected={selected} select={select}
+            add={add} edit={edit} remove={setDeleteConfirmItem} report={report}
+            reveal={async name => (await rpc.call("env_get_value", { name })).reveal}
+            journal={name => navigate("journal", name)} />
+        ) : section === "security" ? (
+          <Security items={items} edit={edit} lock={lock} openLock={() => setLockSettingsOpen(true)} />
+        ) : section === "journal" ? (
+          <Journal entries={events} name={journalName} setName={setJournalName} refresh={refreshJournal} />
+        ) : (
+          <Transfer items={items} hasLock={lock.enabled} report={report}
+            preview={async input => (await rpc.call("env_preview_import", input)).names}
+            save={async input => {
+              const res = await rpc.call("env_import", { ...input, skipProtected: true });
+              setError("");
+              refetch();
+              return res.importedCount;
+            }}
+            download={async input => (await rpc.call("env_export", input)).content} />
+        )}
       </div>
-
-      <Dialog
-        open={addModalOpen}
-        onOpenChange={(open) => {
-          setAddModalOpen(open);
-          if (!open) {
-            setEditingName(null);
-            setFormData(blankForm());
-          }
-        }}
-      >
-        <DialogContent className="sm:max-w-lg">
-          <form onSubmit={handleSave}>
-            <DialogHeader>
-              <DialogTitle>{editingName ? t("editTitle") : t("addTitle")}</DialogTitle>
-              <DialogDescription>{t("addHint")}</DialogDescription>
-            </DialogHeader>
-            <KindFields form={formData} setForm={setFormData} nameLocked={Boolean(editingName)} passwordOptional={Boolean(editingName)} />
-            <DialogFooter className="mt-2 gap-2">
-              <Button type="button" variant="outline" onClick={() => setAddModalOpen(false)} className="w-full sm:w-auto">
-                {t("cancel")}
-              </Button>
-              <Button
-                type="submit"
-                disabled={formPending || !formData.name.trim()}
-                className="w-full sm:w-auto sm:min-w-[130px]"
-              >
-                {editingName ? t("saveChanges") : t("add")}
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
-
-      <Dialog open={deleteConfirmItem !== null} onOpenChange={(open) => !open && setDeleteConfirmItem(null)}>
-        <DialogContent className="sm:max-w-sm">
-          <DialogHeader>
-            <DialogTitle>{t("deleteTitle")}</DialogTitle>
-            <DialogDescription>
-              {t("deleteBody", { name: deleteConfirmItem ?? "" })}
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter className="mt-4">
-            <Button variant="outline" onClick={() => setDeleteConfirmItem(null)}>
-              {t("cancel")}
-            </Button>
-            <Button variant="destructive" onClick={() => deleteConfirmItem && handleDelete(deleteConfirmItem)}>
-              {t("delete")}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      <Dialog open={importModalOpen} onOpenChange={setImportModalOpen}>
-        <DialogContent className="sm:max-w-lg">
-          <form onSubmit={handleImport}>
-            <DialogHeader>
-              <DialogTitle>{t("importTitle")}</DialogTitle>
-              <DialogDescription>{t("importHint")}</DialogDescription>
-            </DialogHeader>
-            <div className="py-4">
-              <textarea
-                required
-                rows={8}
-                value={importText}
-                onChange={(e) => setImportText(e.target.value)}
-                placeholder={"# Example\nOPENAI_API_KEY=sk-...\nOVH_SSH=..."}
-                className={fieldClass("p-3 text-xs")}
-              />
-            </div>
-            <DialogFooter className="mt-2 gap-2">
-              <Button type="button" variant="outline" onClick={() => setImportModalOpen(false)} className="w-full sm:w-auto">
-                {t("cancel")}
-              </Button>
-              <Button
-                type="submit"
-                disabled={importPending || !importText.trim()}
-                className="w-full sm:w-auto sm:min-w-[140px]"
-              >
-                {importPending ? t("importing") : t("importAction")}
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
-
-      <LockSettingsDialog open={lockSettingsOpen} onOpenChange={setLockSettingsOpen} />
-
-      <Dialog open={exportModalOpen} onOpenChange={setExportModalOpen}>
-        <DialogContent className="sm:max-w-lg">
-          <DialogHeader>
-            <DialogTitle>{t("exportTitle")}</DialogTitle>
-            <DialogDescription>{t("exportHint")}</DialogDescription>
-          </DialogHeader>
-          <div className="py-4">
-            <textarea readOnly rows={8} value={exportContent} className={fieldClass("bg-muted p-3 text-xs")} />
-          </div>
-          <DialogFooter className="mt-2 gap-2">
-            <Button type="button" variant="outline" onClick={() => setExportModalOpen(false)} className="w-full sm:w-auto">
-              {t("close")}
-            </Button>
-            <Button
-              type="button"
-              onClick={() => copyToClipboard(exportContent, "export")}
-              className="w-full sm:w-auto sm:min-w-[170px]"
-            >
-              <Icon name={copiedKey === "export" ? "Check" : "Copy"} className="mr-1.5 size-4" />
-              {copiedKey === "export" ? t("copied") : t("copyClipboard")}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
     </div>
-  );
-}
-
-const OUTCOME_LABEL: Record<string, I18nKey> = {
-  issued: "journalIssued",
-  saved: "journalSaved",
-  deleted: "journalDeleted",
-  denied: "journalDenied",
-  timeout: "journalTimeout",
-  cancelled: "journalCancelled",
-  "lock-set": "journalLockSet",
-  "lock-changed": "journalLockChanged",
-  "lock-removed": "journalLockRemoved",
-};
-
-// «Журнал выдачи»: who read, saved or deleted what, from which thread and when. Never the value.
-function JournalSection() {
-  const rpc = useCatalogRpc();
-  const [journal, setJournal] = useState<
-    Array<{ id: number; at: string; name: string; outcome: string; via: string | null; threadId: string | null; threadTitle: string | null; projectName: string | null; purpose: string | null }>
-  >([]);
-  const [error, setError] = useState<string | null>(null);
-
-  const refetch = useCallback(() => {
-    rpc
-      .call("journal_list", { limit: 50, name: null })
-      .then((log) => {
-        setJournal(log.entries);
-        setError(null);
-      })
-      .catch((cause) => setError(cause instanceof Error ? cause.message : String(cause)));
-  }, [rpc]);
-
-  useEffect(() => {
-    refetch();
-  }, [refetch]);
-  useRealtime(ENV_CATALOG_CHANGED, refetch);
-
-  return (
-    <section className="mt-10 space-y-3" aria-label={t("journalTitle")}>
-      <div>
-        <h2 className="text-base font-semibold tracking-tight">{t("journalTitle")}</h2>
-        <p className="mt-1 max-w-2xl text-xs text-muted-foreground">{t("journalHint")}</p>
-      </div>
-      {error ? (
-        <div role="alert" className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-          {error}
-        </div>
-      ) : null}
-      {journal.length === 0 ? (
-        <p className="text-xs text-muted-foreground">{t("journalNone")}</p>
-      ) : (
-        <ul className="divide-y divide-border rounded-md border border-border text-xs">
-          {journal.map((j) => (
-            <li key={j.id} className="flex flex-wrap items-center gap-x-4 gap-y-0.5 px-3 py-1.5">
-              <span className="text-muted-foreground">{new Date(j.at).toLocaleString()}</span>
-              <span className="font-mono font-medium">{j.name}</span>
-              <span>{t(OUTCOME_LABEL[j.outcome] ?? "journalIssued")}</span>
-              <span className="text-muted-foreground">
-                {[j.via, j.threadTitle ?? j.threadId, j.projectName].filter(Boolean).join(" · ")}
-              </span>
-              {j.purpose ? <span className="text-muted-foreground">{j.purpose}</span> : null}
-            </li>
-          ))}
-        </ul>
-      )}
-    </section>
-  );
+    <LockSettingsDialog open={lockSettingsOpen} onOpenChange={setLockSettingsOpen} />
+    <Dialog open={deleteConfirmItem !== null} onOpenChange={(open) => !open && setDeleteConfirmItem(null)}>
+      <DialogContent className="sm:max-w-sm">
+        <DialogHeader>
+          <DialogTitle>{t("deleteTitle")}</DialogTitle>
+          <DialogDescription>
+            {t("deleteBody", { name: deleteConfirmItem ?? "" })}
+          </DialogDescription>
+        </DialogHeader>
+        <DialogFooter className="mt-4">
+          <Button variant="outline" onClick={() => setDeleteConfirmItem(null)}>
+            {t("cancel")}
+          </Button>
+          <Button variant="destructive" onClick={() => deleteConfirmItem && handleDelete(deleteConfirmItem)}>
+            {t("delete")}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  </div>;
 }
 
 function EnvCatalogRequestInteraction({
@@ -1458,6 +1063,7 @@ function EnvCatalogRequestInteraction({
         </div>
         {payload.purpose ? <p className="text-pretty text-xs leading-relaxed">{payload.purpose}</p> : null}
         <p className="text-[11px] text-muted-foreground">{t("requestAes")}</p>
+        <p className="text-xs">{t(payload.protectedByDefault ? "requestProtected" : "ordinaryHint")}</p>
       </div>
       {payload.fields.map((field) => {
         const form = forms[field.name] ?? blankForm(field.kind ?? "secret");

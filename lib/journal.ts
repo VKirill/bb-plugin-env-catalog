@@ -57,7 +57,7 @@ export const JOURNAL_MIGRATIONS: string[] = [
  * lock-set / lock-changed / lock-removed = the page PIN or password was set, changed or removed
  * (never the passcode itself).
  */
-export type JournalOutcome = "issued" | "saved" | "deleted" | "lock-set" | "lock-changed" | "lock-removed";
+export type JournalOutcome = "used" | "failed" | "denied" | "issued" | "saved" | "deleted" | "lock-set" | "lock-changed" | "lock-removed";
 
 export interface JournalEntry {
   id: number;

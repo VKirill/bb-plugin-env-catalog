@@ -31,7 +31,7 @@ TL;DR: Credential handling has sharp edges around a fail-closed master key, `.en
 
 ### Export output contains decrypted credentials
 
-**Problem:** Both export formats decrypt all rows before serialization (`server.ts:366-405`).
+**Problem:** Both export formats decrypt ordinary entries before serialization. Strict and protected entries are excluded, so exports are not full backups.
 
 **Risk:** Redirected files, copied text, or logs can expose plaintext secret values.
 

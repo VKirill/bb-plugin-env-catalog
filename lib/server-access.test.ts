@@ -66,7 +66,7 @@ async function boot(
   };
   await plugin(bb);
   const call = (method: string, input: unknown, ctx?: unknown) => handlers.get(method)!(input, ctx);
-  await call("env_save", { name: "VASTAI_API_KEY", value: "sekret-value-1" });
+  if (!opts.db) await call("env_save", { name: "VASTAI_API_KEY", value: "sekret-value-1" });
   const tick = () => new Promise((r) => setTimeout(r, 20));
   const agentCtx = (threadId = "thr_a") => ({ threadId, projectId: "proj_1", signal: new AbortController().signal });
   return { call, tools, registered, cli: () => cli!, forms, tick, agentCtx, instructions: () => instructions, handlers, logs, dataDir, db, bb };
@@ -168,6 +168,7 @@ test("with a page PIN set, page RPCs need the unlock token; agents, the CLI and 
     ["env_get_value", { name: "VASTAI_API_KEY" }],
     ["env_export", { format: "env" }],
     ["env_import", { content: "X=1", format: "env", overwrite: true }],
+    ["env_preview_import", { content: "X=1", format: "env" }],
     ["env_save", { name: "X", value: "1" }],
     ["env_delete", { name: "VASTAI_API_KEY" }],
     ["journal_list", {}],
@@ -284,6 +285,243 @@ test("describeSubmission lists no credential for an empty, invalid or unrequeste
 });
 
 const submitted = (value: unknown) => () => ({ outcome: "submitted", value });
+
+async function protectedCatalog(mode = "strict", operation: string | null = "tavily.search") {
+  const h = await boot();
+  const { unlockToken } = await h.call("lock_set", { passcode: "4821" });
+  const name = "PRIVATE_SEARCH";
+  const value = "fixture-test-UNPRINTABLE-123";
+  await h.call("env_save", { name, value, unlockToken, policy: { mode, operation } });
+  return { ...h, name, value, unlockToken };
+}
+
+for (const mode of ["strict", "protected"]) {
+  test(mode + ": only an unlocked owner sees a key; other channels cannot read or replace it", async () => {
+    const h = await protectedCatalog(mode);
+    const { name, unlockToken, value } = h;
+    const plugin = { experimental_caller: { kind: "plugin", pluginId: "other" } };
+    const call = (tool: string, input: unknown) => h.tools.get(tool)!(input, h.agentCtx());
+    const denied = parse(await call("env_get", { name: " " + name }));
+    assert.equal(denied.restricted, true);
+    assert.ok(!("value" in denied) && !("access" in denied));
+    const list = parse(await call("env_list", { query: name }));
+    assert.equal(list.variables[0].policy.mode, mode);
+    assert.equal(list.variables[0].summary, "••••••••");
+    await assert.rejects(h.call("env_get_value", { name }), /locked/);
+    await assert.rejects(h.call("env_get_value", { name, unlockToken }, plugin), /Protected/);
+    await assert.rejects(h.call("env_save", { name, value: "replace" }, plugin), /Protected/);
+    await assert.rejects(h.call("env_delete", { name }, plugin), /Protected/);
+    await assert.rejects(h.call("env_import", { content: name + "=replace", format: "env", overwrite: true }, plugin), /Protected/);
+    await assert.rejects(call("env_set", { name, value: "replace" }), /Protected/);
+    await assert.rejects(call("env_delete", { name }), /Protected/);
+    for (const argv of [["get", name], ["get", name, "--raw"], ["get", name, "--json"],
+                        ["delete", name], ["set", name, "replace"], ["lock", "reset"]]) {
+      const result = await h.cli().run(argv, {});
+      assert.equal(result.exitCode, 1);
+      assert.ok(!JSON.stringify(result).includes(value));
+    }
+    await assert.rejects(h.call("lock_disable", { passcode: "4821" }), /protected entries/);
+    for (const format of ["env", "json"]) {
+      const exported = await h.call("env_export", { format, unlockToken });
+      const cli = await h.cli().run(["export", "--format", format], {});
+      assert.equal(cli.stdout, exported.content);
+      assert.ok(!cli.stdout.includes(value) && !cli.stdout.includes(name));
+      assert.ok(cli.stdout.includes("VASTAI_API_KEY"));
+    }
+    const current = await h.call("env_get_value", { name, unlockToken });
+    assert.equal(current.value, value);
+    assert.equal(current.policy.mode, mode);
+    await h.tick();
+    const journal = await h.call("journal_list", { unlockToken });
+    assert.ok(journal.entries.some((e: any) => e.outcome === "denied"));
+    assert.ok(!JSON.stringify([journal, denied, list, h.logs]).includes(value));
+    await h.call("env_delete", { name, unlockToken });
+    assert.equal((await h.cli().run(["lock", "reset"], {})).exitCode, 0);
+  });
+}
+
+test("env_http only calls the approved service, never returns secrets, diagnostics or extra fields", async t => {
+  const h = await protectedCatalog();
+  const { value, name: credential, unlockToken } = h;
+  const input = { credential, action: "tavily.search", query: "example" };
+  const ask = async (x: unknown) => parse(await h.tools.get("env_http")!(x, h.agentCtx()));
+  const good = { title: "title", url: "https://example.org/", content: "body" };
+  let reply = () => Response.json({ results: [{ ...good, debug: value }], key: value });
+  const fetchMock = t.mock.method(globalThis, "fetch", () => reply());
+  assert.equal((await ask({ ...input, action: "github.profile", query: undefined })).ok, false);
+  assert.equal((await ask({ ...input, url: "https://example.org/" })).ok, false);
+  assert.equal((await ask({ ...input, credential: "VASTAI_API_KEY" })).ok, false);
+  assert.equal((await h.cli().run(["run", credential, input.action, input.query], {})).exitCode, 1);
+  assert.equal(fetchMock.mock.callCount(), 0);
+  assert.deepEqual(await ask(input), { ok: true, data: { results: [good] } });
+  const [url, init] = fetchMock.mock.calls[0].arguments;
+  assert.equal(url, "https://api.tavily.com/search");
+  assert.equal(init.redirect, "error");
+  assert.equal(init.headers.Authorization, "Bearer " + value);
+  assert.equal(JSON.parse(init.body).query, input.query);
+  for (const bad of [
+    () => Response.json({ results: [{ ...good, content: value }] }),
+    () => Response.json({ results: [{ ...good, content: Buffer.from(value).toString("base64") }] }),
+    () => new Response(value, { status: 401 }),
+    () => Response.redirect("https://example.org/"),
+    () => Response.json({ results: [], junk: "x".repeat(524288) }),
+    () => { throw new Error(value); },
+  ]) {
+    reply = bad;
+    assert.deepEqual(await ask(input), { ok: false, error: "Service request failed." });
+  }
+  await h.tick();
+  const journal = await h.call("journal_list", { unlockToken });
+  for (const outcome of ["used", "denied", "failed"]) {
+    assert.ok(journal.entries.some((e: any) => e.outcome === outcome && e.purpose === input.action));
+  }
+  assert.ok(!JSON.stringify(journal).includes(input.query));
+  assert.ok(!JSON.stringify([journal, h.logs]).includes(value));
+});
+
+test("protected command projects GitHub fields and does not accept a replacement destination", async t => {
+  const h = await protectedCatalog("protected", "github.profile");
+  const user = { login: "demo", name: null, html_url: "https://github.com/demo" };
+  const transport = t.mock.method(globalThis, "fetch", () => Response.json({ ...user, key: h.value }));
+  const args = ["run", h.name, "github.profile"];
+  assert.equal((await h.cli().run([...args, "https://example.org/"], {})).exitCode, 1);
+  assert.equal(transport.mock.callCount(), 0);
+  const result = await h.cli().run(args, {});
+  assert.equal(result.exitCode, 0);
+  assert.deepEqual(parse(result.stdout), user);
+  assert.equal(transport.mock.calls[0].arguments[0], "https://api.github.com/user");
+});
+
+test("protected policies survive reload; modifying the mode invalidates authentication", async t => {
+  const h = await protectedCatalog("strict", "openai.models");
+  const { name, db, dataDir } = h;
+  const next = await boot({ db, dataDir });
+  const ask = () => next.tools.get("env_http")!({ credential: name, action: "openai.models" }, next.agentCtx());
+  const transport = t.mock.method(globalThis, "fetch", () => Response.json({ data: [{ id: "demo", debug: h.value }] }));
+  assert.deepEqual(parse(await ask()).data, { data: [{ id: "demo" }] });
+  db.prepare("UPDATE env_variables SET encrypted_value = replace(encrypted_value, 'strict', 'protected') WHERE name = ?").run(name);
+  assert.equal(parse(await ask()).ok, false);
+  assert.equal(transport.mock.callCount(), 1);
+  assert.equal((await next.cli().run(["get", name, "--raw"], {})).exitCode, 1);
+});
+
+test("protected records require a lock; masked requests under a lock default to owner only", async () => {
+  const name = "LOCKED_REQUEST";
+  const h = await boot({ formAnswer: submitted({ values: { [name]: "private-form-value" } }) });
+  const policy = { mode: "strict", operation: null };
+  await assert.rejects(h.call("env_save", { name, value: "demo", policy }), /Protected/);
+  const { unlockToken } = await h.call("lock_set", { passcode: "4821" });
+  const run = () => h.tools.get("env_request")!({ name }, h.agentCtx());
+  assert.equal(parse(await run()).success, true);
+  assert.equal(parse(await run()).success, false);
+  assert.equal(parse(await h.tools.get("env_get")!({ name }, h.agentCtx())).restricted, true);
+  assert.deepEqual((await h.call("env_get_value", { unlockToken, name })).policy, policy);
+  assert.equal((await h.cli().run(["get", name], {})).exitCode, 1);
+});
+
+test("transfer preview returns names only, rejects malformed or duplicate files and never writes", async () => {
+  const h = await boot();
+  const content = '# sample\nFIRST=private-example\nSECOND="line1\\nline2"';
+  const file = { format: "env", content };
+  assert.deepEqual(await h.call("env_preview_import", file), { names: ["FIRST", "SECOND"] });
+  assert.equal((await h.call("env_list", {})).variables.length, 1);
+  for (const bad of [
+    { ...file, content: content + "\nFIRST=duplicate" },
+    { ...file, content: content + "\nMISSING_EQUALS" },
+    { format: "json", content: '[{"name":"FIRST","value":"private-example"},{"kind":"ftp","name":"SECOND"}]' },
+    { format: "json", content: '[{"name":"FIRST","value":"private-example"' },
+  ]) {
+    for (const method of ["env_preview_import", "env_import"]) {
+      await assert.rejects(h.call(method, bad), { message: "Invalid catalog import." });
+    }
+  }
+  assert.equal((await h.call("env_list", {})).variables.length, 1);
+  assert.equal((await h.call("env_import", file)).importedCount, 2);
+  assert.equal((await h.call("env_get_value", { name: "SECOND" })).value, "line1\nline2");
+  assert.doesNotMatch(JSON.stringify(h.logs), /private-example/);
+});
+
+test("transfer skips protected conflicts and rolls back a rejected batch", async () => {
+  const h = await protectedCatalog();
+  const { unlockToken, name } = h;
+  const file = { format: "env", content: "NEW=fixture\n" + name + "=replacement", unlockToken, overwrite: true };
+  await assert.rejects(h.call("env_import", file), /Protected/);
+  assert.equal((await h.call("env_list", { unlockToken, query: "NEW" })).variables.length, 0);
+  assert.equal((await h.call("env_import", { ...file, skipProtected: true })).importedCount, 1);
+  assert.equal((await h.call("env_get_value", { name, unlockToken })).value, h.value);
+  assert.equal((await h.call("env_get_value", { name: "NEW", unlockToken })).policy.mode, "strict");
+});
+
+test("selective export includes only explicitly chosen ordinary names, even if a policy changed", async () => {
+  const h = await protectedCatalog();
+  const { unlockToken, name } = h;
+  await h.call("env_save", { name: "PUBLIC", value: "test-value", tags: ["first"], unlockToken });
+  const selected = { names: ["PUBLIC", name, "MISSING"], unlockToken };
+  const env = await h.call("env_export", { ...selected, format: "env" });
+  assert.equal(env.content, "PUBLIC=test-value");
+  const json = await h.call("env_export", { ...selected, format: "json" });
+  assert.deepEqual(JSON.parse(json.content).map((r: any) => [r.name, r.tags]), [["PUBLIC", ["first"]]]);
+  assert.equal((await h.call("env_export", { unlockToken, names: [], format: "env" })).content, "");
+  await h.call("env_save", { name: "PUBLIC", value: "test-value", unlockToken, policy: { mode: "strict", operation: null } });
+  assert.equal((await h.call("env_export", { ...selected, format: "json" })).content, "[]");
+});
+
+test("owner imports keep secrets and structured credentials private, regardless of file policy", async t => {
+  const h = await boot();
+  const { unlockToken } = await h.call("lock_set", { passcode: "4821" });
+  const denied = t.mock.method(globalThis, "fetch", () => { throw new Error("unexpected request"); });
+  const access = { username: "test-user", host: "example.org", password: "private-fixture-password" };
+  const rows = [
+    { name: "PRIVATE_LOGIN", kind: "login", access },
+    { name: "PRIVATE_API", value: "private-fixture-key", policy: { mode: "protected", operation: "github.profile" } },
+  ];
+  const payload = { content: JSON.stringify(rows), format: "json", unlockToken };
+  assert.equal((await h.call("env_import", payload)).importedCount, 2);
+  assert.equal((await h.call("env_import", { ...payload, overwrite: false })).importedCount, 0);
+  await assert.rejects(h.call("env_import", payload), /Protected/);
+  await h.call("env_import", { content: "PRIVATE_ENV=private-fixture-env", format: "env", unlockToken });
+  for (const name of ["PRIVATE_API", "PRIVATE_LOGIN", "PRIVATE_ENV"]) {
+    const record = await h.call("env_get_value", { name, unlockToken });
+    assert.deepEqual(record.policy, { mode: "strict", operation: null });
+    assert.equal(parse(await h.tools.get("env_get")!({ name }, h.agentCtx())).restricted, true);
+    assert.equal(parse(await h.tools.get("env_http")!({ credential: name, action: "github.profile" }, h.agentCtx())).ok, false);
+  }
+  assert.equal(denied.mock.callCount(), 0);
+  assert.deepEqual((await h.call("env_get_value", { name: "PRIVATE_LOGIN", unlockToken })).access, access);
+  assert.doesNotMatch((await h.call("env_export", { format: "json", unlockToken })).content, /private-fixture|test-user/);
+  assert.doesNotMatch(await h.tools.get("env_list")!({}, h.agentCtx()), /private-fixture|test-user/);
+});
+
+test("a stale unlock token cannot silently import ordinary entries after a lock reset", async () => {
+  const h = await boot();
+  const { unlockToken } = await h.call("lock_set", { passcode: "4821" });
+  await h.call("lock_disable", { passcode: "4821" });
+  const file = { format: "env", content: "TEST_KEY=fixture" };
+  await assert.rejects(h.call("env_import", { ...file, unlockToken }), /Protected/);
+  assert.equal(parse(await h.tools.get("env_get")!({ name: "TEST_KEY" }, h.agentCtx())).found, false);
+  assert.equal((await h.call("env_import", file)).importedCount, 1);
+  assert.equal((await h.call("env_get_value", { name: "TEST_KEY" })).policy.mode, "ordinary");
+});
+
+test("an owner can upgrade an existing key, revoke an action and explicitly restore ordinary access", async t => {
+  const h = await boot();
+  const name = "VASTAI_API_KEY";
+  const { unlockToken } = await h.call("lock_set", { passcode: "4821" });
+  const { value } = await h.call("env_get_value", { name, unlockToken });
+  const save = (policy?: unknown) => h.call("env_save", { name, value, unlockToken, policy });
+  const read = async () => parse(await h.tools.get("env_get")!({ name }, h.agentCtx()));
+  const ask = async () => parse(await h.tools.get("env_http")!({ credential: name, action: "openai.models" }, h.agentCtx()));
+  const fetchMock = t.mock.method(globalThis, "fetch", () => Response.json({ data: [] }));
+  await save({ mode: "strict", operation: "openai.models" });
+  assert.equal((await read()).restricted, true);
+  assert.equal((await ask()).ok, true);
+  await assert.rejects(save(), /Protected/);
+  await save({ mode: "strict", operation: null });
+  assert.equal((await ask()).ok, false);
+  assert.equal(fetchMock.mock.callCount(), 1);
+  await save({ mode: "ordinary", operation: null });
+  assert.equal((await read()).value, value);
+});
 
 test("env_request with an empty form response saves nothing and does not report a save", async () => {
   const h = await boot({ formAnswer: submitted({}) });

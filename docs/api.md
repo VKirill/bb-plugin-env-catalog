@@ -16,7 +16,7 @@ sources:
 
 # Env Catalog API and Commands
 
-TL;DR: The plugin exposes twelve BB RPC operations (6 catalog + `journal_list` + 5 lock RPCs), five BB agent tools, and seven CLI commands. `env_delete` is an RPC operation, while `bb env-catalog request` is a CLI command; neither is an HTTP route (`server.ts:56-128`, `server.ts:562-959`, `server.ts:1046-1087`).
+TL;DR: The plugin exposes thirteen BB RPC operations (7 catalog + `journal_list` + 5 lock RPCs), six BB agent tools, and eight CLI commands. `env_delete` is an RPC operation, while `bb env-catalog request` is a CLI command; neither is an HTTP route (`server.ts:56-128`, `server.ts:562-959`, `server.ts:1046-1087`).
 
 ## Purpose
 
@@ -24,7 +24,7 @@ This page catalogs the plugin's callable interfaces. The source registers BB RPC
 
 ## How it works
 
-1. `rpcContract` declares input and output schemas for twelve UI operations: 6 catalog operations, `journal_list`, and 5 lock operations.
+1. `rpcContract` declares input and output schemas for thirteen UI operations: 7 catalog operations, `journal_list`, and 5 lock operations.
 2. The server registers handlers for those operations (`server.ts:562-599`).
 3. The React app calls RPC through `useRpc` and subscribes to `env-catalog:changed` events (`app.tsx:366-394`).
 4. The server separately registers agent tools and a CLI command group (`server.ts:601-959`, `server.ts:1046-1087`).
@@ -57,8 +57,9 @@ The contract assigns a Zod input and output shape to each RPC name. Optional fil
 | `env_get_value` | Requires a string `name`. | Returns name, kind, value/access, reveal text, and metadata; a missing name throws a not-found error (`server.ts:66-80`, `server.ts:566-580`). |
 | `env_save` | Requires a trimmed non-empty name; kind, value, access, description, service, and tags are optional/nullable. | Saves or replaces the named record and returns success/name. Empty credential values or invalid structured access fail in the save path (`server.ts:81-95`, `server.ts:311-350`, `kinds.ts:57-103`). |
 | `env_delete` | Requires a string `name`. | Returns `success: true` if a row was deleted and `false` if no row matched; missing rows do not throw (`server.ts:96-103`, `server.ts:355-363`, `server.ts:586-589`). |
-| `env_export` | `format` must be `env` or `json`. | Returns serialized content. If AES-GCM decryption throws, `exportAll` and the RPC handler do not catch the exception (`server.ts:184-196`, `server.ts:366-405`, `server.ts:590-592`). |
-| `env_import` | Requires content and format `env` or `json`; `overwrite` defaults to `true`. | Returns imported count. Invalid JSON throws an invalid-format error; unsupported or invalid rows are skipped according to the import path (`server.ts:112-120`, `server.ts:408-491`, `server.ts:593-595`). |
+| `env_export` | `format` must be `env` or `json`. Optional `names` selects a subset. | Returns plaintext ordinary entries only. An empty selection exports none. |
+| `env_preview_import` | `content`, `format` (`env` or `json`). | Validates the batch and returns only names, without saving. |
+| `env_import` | Same as preview, plus optional `overwrite` (defaults to true) and `skipProtected`. | A live owner session imports strict records with no agent operation. Other imports are ordinary. Returns the number written. Invalid input rejects the whole batch. |
 
 Every page RPC above (and `journal_list`) takes an optional `unlockToken`. While no PIN is set it is ignored. With a PIN set, a call whose `experimental_caller.kind` is not `plugin` and that carries no live token fails with the locked message; see [Page lock](features/page-lock.md).
 
@@ -72,8 +73,9 @@ Zod rejects payloads that do not match an operation's declared shape. Errors rai
 | `env_get_value` | RPC `env_get_value` | Plugin UI | Return full record for reveal or edit. | Page lock gate: with a PIN set, needs `unlockToken` unless the host marks the caller `plugin` (`server.ts:66-80`, `server.ts:566-580`). |
 | `env_save` | RPC `env_save` | Plugin UI | Create or replace a record. | Page lock gate: with a PIN set, needs `unlockToken` unless the host marks the caller `plugin` (`server.ts:81-95`, `server.ts:582-585`). |
 | `env_delete` | RPC `env_delete` | Plugin UI | Delete by name. | Page lock gate: with a PIN set, needs `unlockToken` unless the host marks the caller `plugin` (`server.ts:96-103`, `server.ts:586-589`). |
-| `env_export` | RPC `env_export` | Plugin UI | Export all rows as `env` or `json`. | Page lock gate: with a PIN set, needs `unlockToken` unless the host marks the caller `plugin` (`server.ts:104-111`, `server.ts:590-592`). |
-| `env_import` | RPC `env_import` | Plugin UI | Import `env` or `json` content; overwrite defaults to true. | Page lock gate: with a PIN set, needs `unlockToken` unless the host marks the caller `plugin` (`server.ts:112-120`, `server.ts:593-595`). |
+| `env_export` | RPC `env_export` | Plugin UI | Export ordinary rows as `env` or `json`. | Page lock gate: with a PIN set, needs `unlockToken` unless the host marks the caller `plugin` (`server.ts:104-111`, `server.ts:590-592`). |
+| `env_preview_import` | RPC `env_preview_import` | Plugin UI | Validate import and list names. | Same page lock gate as export. |
+| `env_import` | RPC `env_import` | Plugin UI | Apply a checked batch. The page skips conflicts by default. | Same page lock gate as export. Protected entries cannot be replaced. |
 
 ### Page lock RPC
 
@@ -93,12 +95,17 @@ Error messages of a failed check come from `lockFailureText` in `contracts.ts`; 
 
 `journal_list {limit?, name?}`: see [Issuance Journal](features/issuance-journal.md). The `env_get` tool takes an optional `purpose` that is written to the journal; `bb env-catalog get` takes `--purpose <text>`. Tools and CLI commands work for any caller, an agent session included. RPCs do too while no page PIN is set; with a PIN set, page RPCs need an unlock token unless the host marks the caller as another plugin (`experimental_caller.kind === "plugin"`, passed since SDK 0.5.24). The plugin does not depend on any VK-only caller mark.
 
+### Per-entry access policy
+
+[Policy rules](features/agent-access.md) take precedence over the page lock exemptions in this reference. `env_list` and owner reads return `policy: {mode, operation}`. The unlocked page supplies it to `env_save`. Other plugins cannot read, replace or delete protected or strict entries. Export always omits them. Legacy callers without a policy cannot overwrite them.
+
 ### Agent tools
 
 | Method | Path / tool | Caller | Purpose | Auth |
 |---|---|---|---|---|
 | `env_list` | Agent tool `env_list` | BB agent | List masked summaries, optionally filtered. | BB agent tool runtime; plugin defines no additional permission predicate (`server.ts:636-667`). |
-| `env_get` | Agent tool `env_get` | BB agent | Retrieve decrypted secret or structured access by exact name. | BB agent tool runtime; plugin defines no additional permission predicate (`server.ts:602-634`). |
+| `env_get` | Agent tool `env_get` | BB agent | Decrypted value or structured access by exact name. | Ordinary only; otherwise returns `restricted: true`. |
+| `env_http` | Agent tool `env_http` | BB agent | Use an approved operation and receive selected response fields. | Strict or protected with matching operation. |
 | `env_set` | Agent tool `env_set` | BB agent | Save secret or structured access. | Any agent; journalled. |
 | `env_delete` | Agent tool `env_delete` | BB agent | Delete a named record. | Any agent; journalled. |
 | `env_request` | Agent tool `env_request` | BB agent in active thread | Open a secure request form and save its completed response; `saved` lists only names whose write succeeded (a failed change notification does not remove a stored name), an empty response or failed write returns `success: false`, and a response naming anything not requested is rejected whole with `rejected: true` before any write. | BB agent tool runtime plus required thread context (`server.ts:861-959`). |
@@ -108,17 +115,18 @@ Error messages of a failed check come from `lockFailureText` in `contracts.ts`; 
 | Method | Path / command | Caller | Purpose | Auth |
 |---|---|---|---|---|
 | `list` | `bb env-catalog list` | BB CLI user or script | List records; supports query, kind, JSON output. | BB CLI registration; no plugin-specific user check (`server.ts:1051-1054`, `server.ts:1104-1140`). |
-| `get` | `bb env-catalog get <NAME>` | BB CLI user or script | Read a record; `--raw` outputs its secret value. | BB CLI registration; no plugin-specific user check (`server.ts:1055-1059`, `server.ts:1141-1152`). |
+| `get` | `bb env-catalog get <NAME>` | BB CLI user or script | Read a record; `--raw` outputs its secret value. | Ordinary only. |
+| `run` | `bb env-catalog run <NAME> <ACTION> [QUERY]` | BB CLI user or script | Execute an approved operation. | Protected only. |
 | `set` | `bb env-catalog set <NAME> …` | BB CLI user or script | Create or replace secret or structured access. | BB CLI registration; no plugin-specific user check (`server.ts:1060-1065`, `server.ts:1153-1190`). |
 | `request` | `bb env-catalog request <NAME...>` | BB CLI user in active or selected thread | Ask for credentials using the BB form. | BB CLI registration; requires thread context (`server.ts:1067-1071`, `server.ts:1192-1231`). |
 | `delete` | `bb env-catalog delete <NAME>` | BB CLI user or script | Remove a record. | BB CLI registration; no plugin-specific user check (`server.ts:1073-1075`, `server.ts:1234-1240`). |
 | `export` | `bb env-catalog export` | BB CLI user or script | Write `env` or JSON content to stdout. | BB CLI registration; no plugin-specific user check (`server.ts:1078-1080`, `server.ts:1242-1249`). |
-| `lock` | `bb env-catalog lock status\|reset` | BB CLI user or script | Show whether the page has a PIN, or remove a forgotten one. `reset` is journalled as `lock-removed` via `cli`. | BB CLI registration; no passcode needed (the CLI can already export every entry). |
+| `lock` | `bb env-catalog lock status\|reset` | BB CLI user or script | Show whether the page has a PIN, or remove a forgotten one. `reset` is journalled as `lock-removed` via `cli`. | BB CLI registration; only `reset` is unavailable while any protected or strict entry exists. |
 
 ## Business rules
 
 - The plugin source contains no HTTP router or HTTP route registration; these APIs are BB SDK interfaces (`server.ts:4-7`, `server.ts:562-599`, `server.ts:1046-1087`).
-- `env_get` returns decrypted values, whereas `env_list` returns masked summaries (`server.ts:602-667`).
+- For ordinary entries, `env_get` returns decrypted values, whereas `env_list` returns masked summaries (`server.ts:602-667`).
 - The secure request CLI command needs the current thread ID, `BB_THREAD_ID`, or explicit `--thread` (`server.ts:1192-1205`).
 - Save and delete operations publish change notifications consumed by the UI (`server.ts:352-362`, `app.tsx:388-394`).
 
@@ -129,7 +137,7 @@ Schema validation errors reject invalid RPC inputs before a handler runs (`serve
 ## Gotchas
 
 - RPC operation identifiers are not URL paths; consumers call the BB plugin RPC layer (`server.ts:562-599`).
-- `get` and `env_get` expose decrypted values to their callers; `list` omits them (`server.ts:602-667`, `server.ts:1141-1152`).
+- For ordinary entries, `get` and `env_get` expose decrypted values to their callers; `list` omits them (`server.ts:602-667`, `server.ts:1141-1152`).
 - There is no CLI file-import command; `env_import` is available through UI RPC (`server.ts:1046-1087`).
 
 See [catalog management](features/catalog-management.md), [agent access](features/agent-access.md), and [import/export](features/import-export.md) for capability behavior.

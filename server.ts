@@ -27,10 +27,13 @@ import {
 } from "./kinds.js";
 import { JOURNAL_MIGRATIONS, createJournalStore, type JournalInput } from "./lib/journal.js";
 import { PAGE_LOCK_JOURNAL_NAME, UI_LOCK_MIGRATIONS, createUiLock, parseLockConfig } from "./lib/ui-lock.js";
-import { loadOrCreateMasterKey } from "./src/modules/catalog/index.js";
+import { header, lockRequired, marker, ordinary, policySchema, restricted, splitEnvelope, vault, type Policy } from "./src/modules/catalog/models/policy.js";
+import { loadOrCreateMasterKey, registerBroker } from "./src/modules/catalog/index.js";
+import { parseImport } from "./src/modules/transfer/models/import.js";
 import { checkRequestSubmission } from "./src/modules/requests/index.js";
 
 export interface EnvRecord {
+  policy: Policy;
   name: string;
   kind: CredentialKind;
   value: string | null;
@@ -44,6 +47,7 @@ export interface EnvRecord {
 }
 
 export interface EnvSummary {
+  policy: Policy;
   name: string;
   kind: CredentialKind;
   maskedValue: string;
@@ -55,6 +59,7 @@ export interface EnvSummary {
 }
 
 const summarySchema = z.object({
+  policy: policySchema,
   name: z.string(),
   kind: credentialKindSchema,
   maskedValue: z.string(),
@@ -105,6 +110,7 @@ export const rpcContract = defineRpcContract({
       value: z.string().nullable(),
       access: z.unknown().nullable(),
       reveal: z.string(),
+      policy: policySchema,
       description: z.string().nullable().optional(),
       service: z.string().nullable().optional(),
       tags: z.array(z.string()).nullable().optional(),
@@ -117,6 +123,7 @@ export const rpcContract = defineRpcContract({
       kind: credentialKindSchema.nullable().optional(),
       value: z.string().nullable().optional(),
       access: accessSchema,
+      policy: policySchema.optional(),
       description: z.string().nullable().optional(),
       service: z.string().nullable().optional(),
       tags: z.array(z.string()).nullable().optional(),
@@ -139,10 +146,15 @@ export const rpcContract = defineRpcContract({
     input: z.object({
       unlockToken,
       format: z.enum(["env", "json"]),
+      names: z.array(z.string()).optional(),
     }),
     output: z.object({
       content: z.string(),
     }),
+  },
+  env_preview_import: {
+    input: z.object({ unlockToken, content: z.string(), format: z.enum(["env", "json"]) }),
+    output: z.object({ names: z.array(z.string()) }),
   },
   env_import: {
     input: z.object({
@@ -150,6 +162,7 @@ export const rpcContract = defineRpcContract({
       content: z.string(),
       format: z.enum(["env", "json"]),
       overwrite: z.boolean().default(true),
+      skipProtected: z.boolean().optional(),
     }),
     output: z.object({
       importedCount: z.number(),
@@ -241,24 +254,27 @@ export default async function plugin(bb: BbPluginApi) {
   }
   bb.log.info(`Env Catalog storage ready at ${pluginStorageDir} (master.key initialized)`);
 
-  function encrypt(plainText: string): string {
+  function encrypt(plainText: string, policy: Policy, name: string): string {
+    const prefix = header(policy);
     const iv = randomBytes(12);
     const cipher = createCipheriv("aes-256-gcm", masterKey, iv);
+    if (prefix) cipher.setAAD(Buffer.from(prefix + name));
     let encrypted = cipher.update(plainText, "utf8", "base64");
     encrypted += cipher.final("base64");
     const tag = cipher.getAuthTag();
-    return `${iv.toString("base64")}:${tag.toString("base64")}:${encrypted}`;
+    return `${prefix}${iv.toString("base64")}:${tag.toString("base64")}:${encrypted}`;
   }
 
-  function decrypt(encryptedPayload: string): string {
-    const parts = encryptedPayload.split(":");
-    if (parts.length !== 3) {
-      return encryptedPayload;
-    }
+  function decrypt(encryptedPayload: string, name: string): string {
+    const { policy, payload } = splitEnvelope(encryptedPayload);
+    const prefix = header(policy);
+    const parts = payload.split(":");
+    if (parts.length !== 3) throw new Error("Invalid encrypted catalog entry.");
     const [ivB64, tagB64, cipherText] = parts;
     const iv = Buffer.from(ivB64, "base64");
     const tag = Buffer.from(tagB64, "base64");
     const decipher = createDecipheriv("aes-256-gcm", masterKey, iv);
+    if (prefix) decipher.setAAD(Buffer.from(prefix + name));
     decipher.setAuthTag(tag);
     let decrypted = decipher.update(cipherText, "base64", "utf8");
     decrypted += decipher.final("utf8");
@@ -315,7 +331,16 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
   let lockConfig = parseLockConfig(await lockSettings.get());
-  const uiLock = createUiLock(db, () => lockConfig);
+  function isProtected(name: string): boolean {
+    return !!db.prepare("SELECT 1 FROM env_variables WHERE name = ? AND encrypted_value GLOB ?")
+      .get(name.trim(), marker + "*");
+  }
+
+  const uiLock = createUiLock(db, () => lockConfig, Date.now, () => {
+    if (db.prepare("SELECT 1 FROM env_variables WHERE encrypted_value GLOB ? LIMIT 1").get(marker + "*")) {
+      throw new Error(lockRequired);
+    }
+  });
 
   const columns = db
     .prepare("PRAGMA table_info(env_variables)")
@@ -371,15 +396,17 @@ export default async function plugin(bb: BbPluginApi) {
       .map((row) => {
         const storedKind = parseKind(row.kind);
         let decrypted = "";
+        let policy = vault;
         try {
-          decrypted = decrypt(row.encrypted_value);
+          policy = splitEnvelope(row.encrypted_value).policy;
+          if (policy.mode === "ordinary") decrypted = decrypt(row.encrypted_value, row.name);
         } catch {
-          decrypted = "";
+          // A damaged record must never fall back to a visible value.
         }
-        const unpacked = unpackStoredValue(storedKind, decrypted || "••••");
         return {
           name: row.name,
-          kind: unpacked.kind,
+          kind: storedKind,
+          policy,
           maskedValue: decrypted ? maskAccess(storedKind, decrypted) : "••••••••",
           description: row.description ?? null,
           service: row.service ?? null,
@@ -391,17 +418,27 @@ export default async function plugin(bb: BbPluginApi) {
       .filter((row) => (kindFilter ? row.kind === kindFilter : true));
   }
 
-  async function getVariable(name: string): Promise<EnvRecord | null> {
+  async function getVariable(
+    name: string,
+    access: "ordinary" | "owner" | ((policy: Policy) => boolean) = "ordinary",
+  ): Promise<EnvRecord | null> {
     const stmt = db.prepare<[string], DbRow>(
       `SELECT * FROM env_variables WHERE name = ?`
     );
     const row = stmt.get(name.trim());
     if (!row) return null;
 
-    const stored = decrypt(row.encrypted_value);
+    const { policy } = splitEnvelope(row.encrypted_value);
+    if (typeof access === "function") {
+      if (!access(policy) || row.kind !== "secret") return null;
+    } else if (access !== "owner" && policy.mode !== "ordinary") {
+      throw new Error(restricted);
+    }
+    const stored = decrypt(row.encrypted_value, row.name);
     const unpacked = unpackStoredValue(parseKind(row.kind), stored);
     return {
       name: row.name,
+      policy,
       kind: unpacked.kind,
       value: unpacked.value,
       access: unpacked.access,
@@ -415,6 +452,7 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   type SaveVariableParams = {
+    policy?: Policy;
     name: string;
     kind?: CredentialKind | null;
     value?: string | null;
@@ -425,12 +463,18 @@ export default async function plugin(bb: BbPluginApi) {
   };
 
   /** Encrypt and upsert one row. No realtime notification: callers decide how to notify. */
-  function writeVariableRow(params: SaveVariableParams): { name: string; kind: CredentialKind } {
+  function writeVariableRow(params: SaveVariableParams, owner = false): { name: string; kind: CredentialKind } {
     const now = new Date().toISOString();
     const cleanName = params.name.trim();
     const kind = parseKind(params.kind ?? "secret");
     const packed = packStoredValue(kind, params.value ?? undefined, params.access);
-    const encrypted = encrypt(packed);
+    const policy = policySchema.parse(params.policy ?? ordinary);
+    if (isProtected(cleanName) && (!owner || !params.policy)) throw new Error(restricted);
+    if (policy.mode !== "ordinary" && (!uiLock.status(null).enabled || (!owner && policy.operation !== null))) {
+      throw new Error(restricted);
+    }
+    if (kind !== "secret" && policy.operation) throw new Error(restricted);
+    const encrypted = encrypt(packed, policy, cleanName);
     const tagsJson = params.tags ? JSON.stringify(params.tags) : null;
 
     const existing = db
@@ -460,12 +504,13 @@ export default async function plugin(bb: BbPluginApi) {
     return { name: cleanName, kind };
   }
 
-  async function saveVariable(params: SaveVariableParams): Promise<void> {
-    const { name, kind } = writeVariableRow(params);
+  async function saveVariable(params: SaveVariableParams, owner = false): Promise<void> {
+    const { name, kind } = writeVariableRow(params, owner);
     bb.realtime.publish(ENV_CATALOG_CHANGED, { name, action: "save", kind });
   }
 
-  async function deleteVariable(name: string): Promise<boolean> {
+  async function deleteVariable(name: string, owner = false): Promise<boolean> {
+    if (!owner && isProtected(name)) throw new Error(restricted);
     const cleanName = name.trim();
     const stmt = db.prepare(`DELETE FROM env_variables WHERE name = ?`);
     const info = stmt.run(cleanName);
@@ -476,13 +521,16 @@ export default async function plugin(bb: BbPluginApi) {
     return deleted;
   }
 
-  async function exportAll(format: "env" | "json"): Promise<string> {
+  async function exportAll(format: "env" | "json", names?: string[]): Promise<string> {
+    const selected = names && new Set(names);
     const stmt = db.prepare<[], DbRow>(
       `SELECT * FROM env_variables ORDER BY name ASC`
     );
     const rows = stmt.all();
-    const records = rows.map((r) => {
-      const stored = decrypt(r.encrypted_value);
+    const records = rows.filter(r =>
+      !r.encrypted_value.startsWith(marker) && (!selected || selected.has(r.name))
+    ).map((r) => {
+      const stored = decrypt(r.encrypted_value, r.name);
       const unpacked = unpackStoredValue(parseKind(r.kind), stored);
       return {
         name: r.name,
@@ -490,6 +538,7 @@ export default async function plugin(bb: BbPluginApi) {
         value: unpacked.value,
         access: unpacked.access,
         description: r.description ?? undefined,
+        tags: parseTags(r.tags) ?? undefined,
         service: r.service ?? undefined,
       };
     });
@@ -518,95 +567,23 @@ export default async function plugin(bb: BbPluginApi) {
     return lines.join("\n");
   }
 
-  async function importContent(
-    content: string,
-    format: "env" | "json",
-    overwrite = true
-  ): Promise<number> {
-    let count = 0;
-    if (format === "json") {
-      try {
-        const parsed = JSON.parse(content);
-        if (Array.isArray(parsed)) {
-          for (const item of parsed) {
-            if (item && typeof item.name === "string") {
-              if (!overwrite) {
-                const existing = await getVariable(item.name);
-                if (existing) continue;
-              }
-              const kind = parseKind(item.kind);
-              if (kind === "secret" && typeof item.value !== "string") continue;
-              await saveVariable({
-                name: item.name,
-                kind,
-                value: typeof item.value === "string" ? item.value : undefined,
-                access: item.access,
-                description: item.description,
-                service: item.service,
-                tags: item.tags,
-              });
-              count++;
-            }
-          }
-        }
-      } catch (err) {
-        throw new Error(`Invalid JSON format: ${err instanceof Error ? err.message : String(err)}`);
+  function importContent(content: string, format: "env" | "json", overwrite = true, policy: Policy = ordinary, skipProtected = false) {
+    const rows = parseImport(content, format);
+    const exists = db.prepare("SELECT 1 FROM env_variables WHERE name = ?");
+    const count = db.transaction(() => {
+      let written = 0;
+      for (const row of rows) {
+        if ((!overwrite && exists.get(row.name)) || (skipProtected && isProtected(row.name))) continue;
+        writeVariableRow({ ...row, policy });
+        written++;
       }
-    } else {
-      const lines = content.split("\n");
-      let currentComment: string | undefined;
-
-      for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line) {
-          currentComment = undefined;
-          continue;
-        }
-        if (line.startsWith("#")) {
-          currentComment = line.replace(/^#+\s*/, "").trim();
-          continue;
-        }
-        const eqIdx = line.indexOf("=");
-        if (eqIdx > 0) {
-          const key = line.slice(0, eqIdx).trim();
-          let rawVal = line.slice(eqIdx + 1).trim();
-
-          if (
-            (rawVal.startsWith('"') && rawVal.endsWith('"')) ||
-            (rawVal.startsWith("'") && rawVal.endsWith("'"))
-          ) {
-            rawVal = rawVal.slice(1, -1);
-          }
-
-          if (!overwrite) {
-            const existing = await getVariable(key);
-            if (existing) {
-              currentComment = undefined;
-              continue;
-            }
-          }
-
-          await saveVariable({
-            name: key,
-            value: rawVal,
-            description: currentComment,
-          });
-          count++;
-          currentComment = undefined;
-        }
-      }
-    }
-
-    if (count > 0) {
-      bb.realtime.publish(ENV_CATALOG_CHANGED, { action: "import", count });
-    }
+      return written;
+    })();
+    if (count) bb.realtime.publish(ENV_CATALOG_CHANGED, { action: "import", count });
     return count;
   }
 
-  // ---- Agent access: free reads, passive journal ------------------------------------
-  // Any agent session reads, saves and deletes entries at once (owner decision 2026-10-08):
-  // no grant, no form, no wait. The only trace is the issuance journal (who, thread, project,
-  // name, time, stated purpose; never the value), shown on the page as «Журнал выдачи».
+  // Journal metadata never includes credentials, broker queries or response bodies.
   interface ThreadInfo {
     title: string | null;
     projectId: string | null;
@@ -650,6 +627,7 @@ export default async function plugin(bb: BbPluginApi) {
         projectId: info?.projectId ?? who.projectId ?? null,
         projectName: info?.projectName ?? null,
       });
+      bb.realtime.publish("env-catalog:journal-changed", {});
     })().catch((err: unknown) => bb.log.warn(`journal: write failed: ${String(err)}`));
   }
 
@@ -660,6 +638,12 @@ export default async function plugin(bb: BbPluginApi) {
   function gate(token: string | null | undefined, context?: ExperimentalPluginRpcHandlerContext): void {
     if (context?.experimental_caller?.kind === "plugin") return;
     uiLock.requireUnlocked(token ?? null);
+  }
+
+  function ownerSession(token: string | null | undefined, context?: ExperimentalPluginRpcHandlerContext) {
+    if (!token || context?.experimental_caller?.kind === "plugin") return false;
+    const status = uiLock.status(token);
+    return status.enabled && status.unlocked;
   }
 
   const lockChanged = () => bb.realtime.publish(ENV_CATALOG_LOCK_CHANGED, {});
@@ -676,7 +660,7 @@ export default async function plugin(bb: BbPluginApi) {
     },
     env_get_value: async ({ unlockToken, name }, context) => {
       gate(unlockToken, context);
-      const record = await getVariable(name);
+      const record = await getVariable(name, ownerSession(unlockToken, context) ? "owner" : "ordinary");
       if (!record) {
         throw new Error(`Secret '${name}' not found.`);
       }
@@ -686,6 +670,7 @@ export default async function plugin(bb: BbPluginApi) {
         value: record.value,
         access: record.access,
         reveal: revealText(record.kind, record.stored),
+        policy: record.policy,
         description: record.description ?? null,
         service: record.service ?? null,
         tags: record.tags ?? null,
@@ -693,21 +678,31 @@ export default async function plugin(bb: BbPluginApi) {
     },
     env_save: async ({ unlockToken, ...params }, context) => {
       gate(unlockToken, context);
-      await saveVariable(params);
+      const owner = ownerSession(unlockToken, context);
+      if (params.policy && params.policy.mode !== "ordinary" && !owner) throw new Error(restricted);
+      await saveVariable(params, owner);
       return { success: true, name: params.name.trim() };
     },
     env_delete: async ({ unlockToken, name }, context) => {
       gate(unlockToken, context);
-      const success = await deleteVariable(name);
+      const success = await deleteVariable(name, ownerSession(unlockToken, context));
       return { success };
     },
-    env_export: async ({ unlockToken, format }, context) => {
+    env_export: async ({ unlockToken, format, names }, context) => {
       gate(unlockToken, context);
-      return { content: await exportAll(format) };
+      return { content: await exportAll(format, names) };
     },
-    env_import: async ({ unlockToken, content, format, overwrite }, context) => {
+    env_preview_import: async ({ unlockToken, content, format }, context) => {
       gate(unlockToken, context);
-      return { importedCount: await importContent(content, format, overwrite) };
+      return { names: parseImport(content, format).map(row => row.name) };
+    },
+    env_import: async ({ unlockToken, content, format, overwrite, skipProtected }, context) => {
+      gate(unlockToken, context);
+      // Only a live page session can import owner-only entries. Never trust a policy in the file.
+      const owner = ownerSession(unlockToken, context);
+      if (unlockToken && !owner) throw new Error(restricted);
+      const policy = owner ? vault : ordinary;
+      return { importedCount: importContent(content, format, overwrite, policy, skipProtected) };
     },
     journal_list: async ({ unlockToken, limit, name }, context) => {
       gate(unlockToken, context);
@@ -736,11 +731,15 @@ export default async function plugin(bb: BbPluginApi) {
   bb.rpc.register(rpcContract, handlers);
   bb.log.info("Env Catalog RPC handlers registered");
 
+  const runCredential = registerBroker(bb, getVariable, (name, action, via, outcome, caller) => {
+    recordAccess({ name, via, outcome, purpose: action }, caller);
+  });
+
   // Register Agent Tools
   bb.agents.registerTool({
     name: "env_get",
     description:
-      "Retrieve a credential from Env Catalog by exact name: API key, FTP/SFTP account, SSH key, or site login. Returns the value at once, no approval step. Do not echo the secret in chat.",
+      "Read an ordinary credential. Restricted entries do not reveal values. Prefer env_http when an operation is available.",
     parameters: z.object({
       name: z.string().describe("Exact name of the variable (e.g. OPENAI_API_KEY, TAVILY_API_KEY)"),
       purpose: z
@@ -755,6 +754,10 @@ export default async function plugin(bb: BbPluginApi) {
       },
     },
     async execute({ name, purpose }, ctx) {
+      if (isProtected(name)) {
+        recordAccess({ name, outcome: "denied", via: "tool" }, ctx);
+        return JSON.stringify({ found: true, restricted: true, message: restricted });
+      }
       const item = await getVariable(name);
       if (!item) {
         return JSON.stringify({
@@ -804,6 +807,7 @@ export default async function plugin(bb: BbPluginApi) {
           kind: s.kind,
           service: s.service,
           description: s.description,
+          policy: s.policy,
           summary: s.maskedValue,
           tags: s.tags,
           updatedAt: s.updatedAt,
@@ -945,7 +949,7 @@ export default async function plugin(bb: BbPluginApi) {
     purpose?: string | null;
     signal?: AbortSignal;
   }): Promise<
-    | { outcome: "submitted"; payload: import("./contracts.js").EnvRequestResponse }
+    | { outcome: "submitted"; payload: import("./contracts.js").EnvRequestResponse & { protectedByDefault: boolean } }
     | { outcome: "cancelled"; reason: string }
   > {
     const title =
@@ -953,6 +957,7 @@ export default async function plugin(bb: BbPluginApi) {
         ? `Add ${options.fields[0].name} to Env Catalog`
         : `Add secrets to Env Catalog (${options.fields.length} variables)`;
 
+    const protectedByDefault = uiLock.status(null).enabled;
     const result = await bb.ui.requestInput(
       {
         threadId: options.threadId,
@@ -1015,6 +1020,7 @@ export default async function plugin(bb: BbPluginApi) {
         },
         payload: {
           purpose: options.purpose ?? null,
+          protectedByDefault,
           fields: options.fields.map((f) => ({
             name: f.name,
             kind: parseKind(f.kind ?? "secret"),
@@ -1038,7 +1044,7 @@ export default async function plugin(bb: BbPluginApi) {
       `Env Catalog secret request submitted (${parsed.data.entries?.length ?? Object.keys(parsed.data.values ?? {}).length} credential(s); names only, values never logged)`,
     );
 
-    return { outcome: "submitted", payload: parsed.data };
+    return { outcome: "submitted", payload: { ...parsed.data, protectedByDefault } };
   }
 
   /**
@@ -1070,7 +1076,7 @@ export default async function plugin(bb: BbPluginApi) {
   };
 
   async function persistRequestPayload(
-    payload: import("./contracts.js").EnvRequestResponse,
+    payload: import("./contracts.js").EnvRequestResponse & { protectedByDefault: boolean },
     fields: Array<{ name: string; kind?: CredentialKind | null; description?: string | null; service?: string | null }>,
   ): Promise<PersistResult> {
     // Check every submitted name before the first write, with the same function the timeline
@@ -1114,7 +1120,7 @@ export default async function plugin(bb: BbPluginApi) {
     for (const write of writes) {
       let written: { name: string; kind: CredentialKind };
       try {
-        written = writeVariableRow(write);
+        written = writeVariableRow({ ...write, policy: payload.protectedByDefault || uiLock.status(null).enabled ? vault : ordinary });
       } catch (err) {
         // Never pass the raw exception text on: return and log only a known safe reason.
         const reason = safeWriteFailureReason(err);
@@ -1273,7 +1279,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   // Dynamic Instructions for Agents
   bb.agents.contributeInstructions(() => {
-    return "Env Catalog is active. It stores API keys, FTP/FTPS/SFTP accounts, SSH private keys, and site logins encrypted on the BB server for every enrolled machine. Before asking the user: env_list (optional query or kind=secret|ftp|ssh|login), then env_get with the exact name; the value comes back at once, no approval step (or `bb env-catalog get NAME --raw` in the shell). env_get returns value and/or access fields (host, username, password, privateKey). Do not repeat secrets in chat and do not copy a value into a file: ask env_get each time. If access is missing, env_request with name and kind (the owner types it into a masked form). If the user pastes a credential into the chat, save it with env_set (kind + fields) and do not repeat it. Reads, saves and deletes are written to the issuance journal (thread, project, name, time; never the value). File Gateway FTP is only for browsing site files in BB; use Env Catalog when a script, SSH session, or API call needs the credential.";
+    return "Env Catalog: env_list shows names and policy. For restricted credentials use env_http with credential and the exact approved action; only tavily.search accepts query. A null operation on a restricted entry means owner-only. Never ask to bypass restrictions. env_get and CLI get expose ordinary values: avoid printing them, returning them to the model or writing them to files. Use env_request for missing credentials, never ask for keys in chat. Use env_set only for ordinary entries. Access is journalled.";
   });
 
   // CLI Command Registration
@@ -1283,6 +1289,7 @@ export default async function plugin(bb: BbPluginApi) {
     "Usage:",
     "  bb env-catalog list [--query <text>] [--kind secret|ftp|ssh|login] [--json]",
     "  bb env-catalog get <NAME> [--raw] [--purpose <text>]",
+    "  bb env-catalog run <NAME> <ACTION> [QUERY]",
     "  bb env-catalog set <NAME> <VALUE> [--desc <text>] [--service <text>]",
     "  bb env-catalog set <NAME> --kind ftp --host <h> --user <u> --password <p> [--protocol ftp|ftps|sftp] [--port <n>] [--root <path>] [--fingerprint <hex>]",
     "  bb env-catalog set <NAME> --kind ssh --host <h> --user <u> --private-key <pem> [--port 22] [--passphrase <p>] [--fingerprint <hex>]",
@@ -1367,8 +1374,13 @@ export default async function plugin(bb: BbPluginApi) {
       },
       {
         name: "get",
-        summary: "Get decrypted value of a secret (returned at once, written to the issuance journal)",
+        summary: "Read an ordinary entry (recorded in the journal)",
         usage: "bb env-catalog get <NAME> [--raw] [--purpose <text>]",
+      },
+      {
+        name: "run",
+        summary: "Run an approved protected-mode command without printing its key",
+        usage: "bb env-catalog run <NAME> <ACTION> [QUERY]",
       },
       {
         name: "set",
@@ -1389,7 +1401,7 @@ export default async function plugin(bb: BbPluginApi) {
       },
       {
         name: "export",
-        summary: "Export secrets as .env or JSON",
+        summary: "Export ordinary entries only as .env or JSON",
         usage: "bb env-catalog export [--format env|json]",
       },
       {
@@ -1444,7 +1456,7 @@ export default async function plugin(bb: BbPluginApi) {
           const table = items
             .map(
               (it) =>
-                `${it.name.padEnd(28)} ${it.kind.padEnd(7)} ${it.maskedValue.padEnd(24)} ${
+                `${it.name.padEnd(28)} ${it.kind.padEnd(7)} ${it.policy.mode.padEnd(10)} ${it.maskedValue.padEnd(24)} ${
                   it.service ? `[${it.service}] ` : ""
                 }${it.description || ""}`
             )
@@ -1452,9 +1464,20 @@ export default async function plugin(bb: BbPluginApi) {
           return reply(items, table);
         }
 
+        case "run": {
+          if (args.length < 2 || args.length > 3) return error("Usage: bb env-catalog run <NAME> <ACTION> [QUERY]");
+          const [credential, action, query] = args;
+          const result = await runCredential({ credential, action, query }, who);
+          return result.ok ? reply(result.data, JSON.stringify(result.data)) : error(result.error);
+        }
+
         case "get": {
           const name = args[0];
           if (!name) return error("Variable name required: bb env-catalog get <NAME>");
+          if (isProtected(name)) {
+            recordAccess({ name, outcome: "denied", via: "cli" }, who);
+            return error(restricted);
+          }
           const item = await getVariable(name);
           if (!item) return error(`Variable '${name}' not found.`);
           const pIdx = args.indexOf("--purpose");
@@ -1475,6 +1498,7 @@ export default async function plugin(bb: BbPluginApi) {
           if (!name) {
             return error("Name required: bb env-catalog set <NAME> …");
           }
+          if (isProtected(name)) return error(restricted);
           const take = (flag: string) => {
             const idx = args.indexOf(flag);
             return idx !== -1 && args[idx + 1] ? args[idx + 1] : undefined;
@@ -1559,6 +1583,7 @@ export default async function plugin(bb: BbPluginApi) {
         case "delete": {
           const name = args[0];
           if (!name) return error("Variable name required: bb env-catalog delete <NAME>");
+          if (isProtected(name)) return error(restricted);
           const deleted = await deleteVariable(name);
           if (!deleted) return error(`Variable '${name}' not found.`);
           recordAccess({ name, outcome: "deleted", via: "cli" }, who);
@@ -1582,7 +1607,13 @@ export default async function plugin(bb: BbPluginApi) {
             return reply({ enabled }, enabled ? "The Env Catalog page needs a PIN or password." : "The Env Catalog page has no PIN or password.");
           }
           if (action === "reset") {
-            const removed = uiLock.reset();
+            let removed: boolean;
+            try {
+              removed = uiLock.reset();
+            } catch (cause) {
+              if (cause instanceof Error && cause.message === lockRequired) return error(lockRequired);
+              throw cause;
+            }
             if (removed) {
               recordAccess({ name: PAGE_LOCK_JOURNAL_NAME, outcome: "lock-removed", via: "cli" }, who);
               lockChanged();

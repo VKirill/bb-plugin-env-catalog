@@ -5,7 +5,7 @@ description: "Unified encrypted catalog of API keys, FTP/SFTP, SSH keys, and sit
 
 # Env Catalog
 
-> **Reading is free.** `env_get` (and `bb env-catalog get NAME --raw` in a shell) returns the value at once from any session: no grant, no form, no wait. Every read, save and delete is written to the issuance journal (thread, project, name, time, your optional `purpose`; never the value), shown on the Env Catalog page as «Журнал выдачи». Keep the value out of the chat reply and out of files (`~/.config/...`, `.env` in a repo): load it into a shell variable or pipe it straight to the consumer, and ask again next time instead of caching it.
+> **Check `env_list` first.** A protected or strict entry never returns raw credentials to an agent. Never ask to bypass a restriction. An ordinary value returned by a tool may reach the model; do not print it or write it to files.
 
 Encrypted storage on the BB server for API keys, FTP/FTPS/SFTP accounts, SSH private keys, and site logins. Every enrolled machine sees the same catalog.
 
@@ -13,7 +13,7 @@ Encrypted storage on the BB server for API keys, FTP/FTPS/SFTP accounts, SSH pri
 
 1. **Before asking the user for any access** (API key, FTP, SSH, panel login):
    - `env_list` — names, kinds, hosts (values omitted).
-   - `env_get` with the exact name: the value comes back at once.
+   - Read `policy.mode` and `policy.operation`. For strict/protected entries call `env_http` with that exact operation. Null means owner-only for those modes. Use `env_get` only for ordinary credentials and keep its output out of model context.
 2. **If it is missing:** call `env_request` with `name` and `kind` (`secret` | `ftp` | `ssh` | `login`). Never ask the user to paste secrets into chat.
 3. **If they already pasted a credential in the thread** and asked you to keep it: save it with `env_set` (and do not repeat it in your reply). If they did not ask to keep it, use it for the task and tell them it is not saved.
 4. **File Gateway FTP** is only for browsing site files inside BB. Use Env Catalog when a script, `ssh`, deploy, or API call needs the credential.
@@ -39,7 +39,15 @@ Names stay env-style: `OPENAI_API_KEY`, `OVH_SSH`, `FTP_OHMYSEO`.
 ```
 `kind` is optional. Result includes `name`, `kind`, `service`, `description`, `summary` (masked).
 
-### `env_get`
+### `env_http`
+
+```json
+{ "credential": "TAVILY_API_KEY", "action": "tavily.search", "query": "example" }
+```
+
+Only `tavily.search` takes a query. `github.profile` and `openai.models` take no other arguments. Never supply headers, credentials, or destinations. The server sends the key directly to the approved service.
+
+### `env_get` (ordinary only)
 ```json
 { "name": "OVH_SSH", "purpose": "deploy the site to OVH" }
 ```
@@ -89,14 +97,14 @@ Deletes an entry (recorded in the journal). Delete only what the owner asked you
 
 ## CLI
 
-Every command works from any session, an agent shell included; reads, saves and deletes are journalled. `get` accepts `--purpose "text"` for the journal.
+Only protected mode accepts `run`. Only ordinary mode allows raw reads and export. Never send raw output back to the model.
 
 ```bash
 bb env-catalog list [--kind ssh]
-bb env-catalog get OVH_SSH --raw --purpose "deploy"   # prints the secret at once; do not paste the output into the chat
+bb env-catalog run TAVILY_API_KEY tavily.search "example"  # protected mode only
 bb env-catalog set OPENAI_API_KEY sk-proj-... --service OpenAI
 bb env-catalog set OVH_SSH --kind ssh --host 1.2.3.4 --user ubuntu --private-key "-----BEGIN…"
 bb env-catalog request OVH_SSH --kind ssh --purpose "Deploy"
-bb env-catalog export --format json      # prints every secret: only when the owner asked for an export
-bb env-catalog lock status                # is the Env Catalog page behind a PIN? (`lock reset` removes it: only when the owner asks)
+bb env-catalog export --format json      # ordinary entries only; only on explicit owner request
+bb env-catalog lock status                # reset is disabled while protected entries exist
 ```

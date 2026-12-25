@@ -2,7 +2,11 @@ import { z } from "zod";
 
 export const modes = ["strict", "protected", "ordinary"] as const;
 export type Mode = (typeof modes)[number];
-export const operations = ["tavily.search", "github.profile", "openai.models"] as const;
+export const httpOperations = ["tavily.search", "github.profile", "openai.models"] as const;
+export const httpOperationSchema = z.enum(httpOperations);
+export type HttpOperation = z.infer<typeof httpOperationSchema>;
+export const totpOperations = ["totp.code"] as const;
+export const operations = [...httpOperations, ...totpOperations] as const;
 export const operationSchema = z.enum(operations);
 export type Operation = z.infer<typeof operationSchema>;
 export const policySchema = z.object({

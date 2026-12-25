@@ -4,6 +4,7 @@ import { t } from "@/i18n";
 import type { EnvSummary } from "@/server";
 import type { JournalEntry } from "@/lib/journal";
 import { modes } from "../models/policy.js";
+import { TotpCard, type TotpCodeSnapshot } from "../../totp/ui/totp-card";
 import { eventTime, Filter, Heading, KindIcon, ModeBadge, services } from "./shared";
 
 export type Filters = { query: string; kind: string; mode: string };
@@ -21,11 +22,12 @@ type CatalogProps = {
   remove: (name: string) => void;
   journal: (name: string) => void;
   reveal: (name: string) => Promise<string>;
+  totpCode: (name: string) => Promise<TotpCodeSnapshot>;
   report: (error: unknown) => void;
 };
 
-function Details({ item, event, back, edit, remove, journal, reveal, report }: Pick<CatalogProps,
-  "edit" | "remove" | "journal" | "reveal" | "report"> & {
+function Details({ item, event, back, edit, remove, journal, reveal, totpCode, report }: Pick<CatalogProps,
+  "edit" | "remove" | "journal" | "reveal" | "totpCode" | "report"> & {
   item: EnvSummary; event?: JournalEntry; back: () => void;
 }) {
   const [value, setValue] = useState<string | null>(null);
@@ -66,12 +68,13 @@ function Details({ item, event, back, edit, remove, journal, reveal, report }: P
     <hr />
     <strong>{t("agentCan")}</strong>
     <div className={"ec-permission ec-" + mode}>
-      <Icon name={mode === "ordinary" ? "Eye" : "SecurityCheck"} />
+      <Icon name={mode === "ordinary" && item.kind !== "totp" ? "Eye" : "SecurityCheck"} />
       <div>{operation ? <>
         <strong>{t(operation)}</strong><code>{operation}</code>
-        <small>{t("receivedBy", { service: services[operation] })}</small>
-      </> : t(mode === "ordinary" ? "ordinaryHint" : "ownerOnly")}</div>
+        <small>{operation === "totp.code" ? t("totpProtectedDetail") : t("receivedBy", { service: services[operation] })}</small>
+      </> : t(mode === "ordinary" ? (item.kind === "totp" ? "totpOrdinaryHint" : "ordinaryHint") : "ownerOnly")}</div>
     </div>
+    {item.kind === "totp" && <TotpCard name={name} fetchCode={totpCode} report={report} />}
     <p>{t("colValue")}</p>
     <div className="ec-line">
       <code className="ec-secret">{value ?? "•••• •••• •••• ••••"}</code>
@@ -138,7 +141,7 @@ export function Catalog(props: CatalogProps) {
             </button>
           </div>
           <Filter label={t("allTypes")} value={filters.kind} onChange={kind => filter({ ...filters, kind })}
-            options={[["secret", t("kindSecret")], ["login", t("kindLogin")], ["ftp", "FTP"], ["ssh", "SSH"]]} />
+            options={[["secret", t("kindSecret")], ["totp", t("kindTotp")], ["login", t("kindLogin")], ["ftp", "FTP"], ["ssh", "SSH"]]} />
           <Filter label={t("mode")} value={filters.mode} onChange={mode => filter({ ...filters, mode })}
             options={modes.map(mode => [mode, t(mode)])} />
         </div>

@@ -1,9 +1,9 @@
 import { z } from "zod";
-import { operationSchema, type Policy } from "../../models/policy.js";
+import { httpOperationSchema, type Policy } from "../../models/policy.js";
 
 export const requestSchema = z.object({
   credential: z.string().trim().min(1),
-  action: operationSchema,
+  action: httpOperationSchema,
   query: z.string().trim().min(1).max(512).optional(),
 }).strict();
 

@@ -36,7 +36,14 @@ import {
   type FtpAccess,
   type LoginAccess,
   type SshAccess,
+  type TotpAccess,
 } from "./kinds.js";
+import {
+  TOTP_DEFAULT_DIGITS,
+  TOTP_DEFAULT_PERIOD,
+  type TotpAlgorithm,
+} from "./src/modules/totp/models/otpauth.js";
+import { TotpBatchPreview, TotpFields, type TotpBatchState } from "./src/modules/totp/ui/totp-fields";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
@@ -54,11 +61,12 @@ import { lockRequired, ordinary, restricted, vault, type Policy } from "./src/mo
 
 const ENV_CATALOG_CHANGED = "env-catalog:changed";
 
-const KIND_LABEL: Record<CredentialKind, "kindSecret" | "kindFtp" | "kindSsh" | "kindLogin"> = {
+const KIND_LABEL: Record<CredentialKind, "kindSecret" | "kindFtp" | "kindSsh" | "kindLogin" | "kindTotp"> = {
   secret: "kindSecret",
   ftp: "kindFtp",
   ssh: "kindSsh",
   login: "kindLogin",
+  totp: "kindTotp",
 };
 
 interface SecretFormData {
@@ -77,6 +85,12 @@ interface SecretFormData {
   privateKey: string;
   passphrase: string;
   url: string;
+  totpSecret: string;
+  totpIssuer: string;
+  totpAccount: string;
+  totpAlgorithm: TotpAlgorithm;
+  totpDigits: string;
+  totpPeriod: string;
 }
 
 function blankForm(kind: CredentialKind = "secret"): SecretFormData {
@@ -96,6 +110,12 @@ function blankForm(kind: CredentialKind = "secret"): SecretFormData {
     privateKey: "",
     passphrase: "",
     url: "",
+    totpSecret: "",
+    totpIssuer: "",
+    totpAccount: "",
+    totpAlgorithm: "SHA1",
+    totpDigits: String(TOTP_DEFAULT_DIGITS),
+    totpPeriod: String(TOTP_DEFAULT_PERIOD),
   };
 }
 
@@ -137,12 +157,30 @@ function formFromRecord(full: {
     next.host = a.host ?? "";
     next.username = a.username ?? "";
     next.password = a.password ?? "";
+  } else if (kind === "totp") {
+    const a = access as Partial<TotpAccess>;
+    next.totpSecret = a.secret ?? "";
+    next.totpIssuer = a.issuer ?? "";
+    next.totpAccount = a.account ?? "";
+    next.totpAlgorithm = a.algorithm ?? "SHA1";
+    next.totpDigits = String(a.digits ?? TOTP_DEFAULT_DIGITS);
+    next.totpPeriod = String(a.period ?? TOTP_DEFAULT_PERIOD);
   }
   return next;
 }
 
 function accessFromForm(form: SecretFormData): Record<string, unknown> | null {
   if (form.kind === "secret") return null;
+  if (form.kind === "totp") {
+    return {
+      secret: form.totpSecret.trim(),
+      issuer: form.totpIssuer.trim() || undefined,
+      account: form.totpAccount.trim() || undefined,
+      algorithm: form.totpAlgorithm,
+      digits: Number(form.totpDigits) || TOTP_DEFAULT_DIGITS,
+      period: Number(form.totpPeriod) || TOTP_DEFAULT_PERIOD,
+    };
+  }
   if (form.kind === "ftp") {
     return {
       protocol: form.protocol,
@@ -212,10 +250,14 @@ function KindFields({
   form,
   setForm,
   nameLocked,
+  existingNames,
+  onTotpBatch,
 }: {
   form: SecretFormData;
   setForm: (next: SecretFormData) => void;
   nameLocked: boolean;
+  existingNames?: string[];
+  onTotpBatch?: (batch: TotpBatchState) => void;
 }) {
   const id = useId();
   const set = (patch: Partial<SecretFormData>) => setForm({ ...form, ...patch });
@@ -378,6 +420,15 @@ function KindFields({
             />
           </label>
         </>
+      ) : null}
+      {form.kind === "totp" ? (
+        <TotpFields
+          values={form}
+          nameLocked={nameLocked}
+          existingNames={existingNames}
+          onChange={(patch) => set(patch)}
+          onBatchDetected={onTotpBatch}
+        />
       ) : null}
       <label className="grid gap-1.5 text-xs font-medium">
         {t("service")}
@@ -803,7 +854,7 @@ function EnvCatalogPage() {
   const [lockSettingsOpen, setLockSettingsOpen] = useState(false);
   const [deleteConfirmItem, setDeleteConfirmItem] = useState<string | null>(null);
   const [draft, setDraft] = useState<{
-    editing: boolean; data: SecretFormData; policy: Policy; tags: string[] | null;
+    editing: boolean; data: SecretFormData; policy: Policy; tags: string[] | null; totpBatch?: TotpBatchState | null;
   } | null>(null);
   const [pending, setPending] = useState(false);
   const editId = useRef(0);
@@ -847,16 +898,48 @@ function EnvCatalogPage() {
   async function save(e: FormEvent) {
     e.preventDefault();
     if (!draft || pending) return;
-    const { data, policy, tags, editing } = draft;
+    const { data, policy, tags, editing, totpBatch } = draft;
+    if (totpBatch) {
+      const selectedEntries = totpBatch.items.filter(it => it.selected && it.name.trim());
+      if (selectedEntries.length === 0) return;
+      setPending(true);
+      try {
+        const effectivePolicy: Policy =
+          policy.operation && policy.operation !== "totp.code" ? { ...policy, operation: null } : policy;
+        const res = await rpc.call("env_save_totp_batch", {
+          entries: selectedEntries.map(it => ({
+            name: it.name.trim(),
+            access: {
+              secret: it.account.secret,
+              issuer: it.account.issuer || undefined,
+              account: it.account.account || undefined,
+              algorithm: it.account.algorithm,
+              digits: it.account.digits,
+              period: it.account.period,
+            },
+            service: it.service.trim() || it.account.issuer || null,
+            description: it.description.trim() || null,
+          })),
+          policy: effectivePolicy,
+          overwrite: totpBatch.overwrite,
+        });
+        if (res.saved[0]) select(res.saved[0]);
+        filter(emptyFilters);
+        navigate(section);
+        refetch();
+      } catch (cause) { report(cause); } finally { setPending(false); }
+      return;
+    }
     const name = data.name.trim();
     if (!name) return;
     if (!editing && items?.some(item => item.name === name)) return report(t("duplicate"));
     setPending(true);
     try {
       const secret = data.kind === "secret";
+      const keepOp = (secret && policy.operation !== "totp.code") || (data.kind === "totp" && policy.operation === "totp.code");
       await rpc.call("env_save", {
         name, kind: data.kind, value: secret ? data.value : null, access: accessFromForm(data),
-        policy: secret ? policy : { ...policy, operation: null },
+        policy: keepOp ? policy : { ...policy, operation: null },
         service: data.service.trim() || null, description: data.description.trim() || null, tags,
       });
       select(name);
@@ -896,21 +979,37 @@ function EnvCatalogPage() {
         {!items ? <EmptyState>{t("loading")}</EmptyState> : draft ? (
           <form onSubmit={save} autoComplete="off">
             <Heading title={t(draft.editing ? "configureTitle" : "addTitle")}
-              hint={t(section) + " / " + (draft.data.name || t("newEntry"))}>
+              hint={t(section) + " / " + (draft.totpBatch ? t("kindTotp") : (draft.data.name || t("newEntry")))}>
               <button type="button" className="ec-btn" disabled={pending} onClick={() => navigate(section)}>{t("cancel")}</button>
-              <button type="submit" className="ec-btn ec-primary" disabled={pending || !draft.data.name.trim()}>
-                <Icon name={pending ? "Spinner" : "Check"} />{t("save")}
+              <button type="submit" className="ec-btn ec-primary" disabled={pending || (draft.totpBatch ? draft.totpBatch.items.filter(it => it.selected && it.name.trim()).length === 0 : !draft.data.name.trim())}>
+                <Icon name={pending ? "Spinner" : "Check"} />
+                {draft.totpBatch ? t("totpBatchSave", { n: draft.totpBatch.items.filter(it => it.selected && it.name.trim()).length }) : t("save")}
               </button>
             </Heading>
             <div className="ec-columns ec-editor">
               <section className="ec-card">
                 <h2>{t("details")}</h2>
-                <KindFields form={draft.data} nameLocked={draft.editing} setForm={data => setDraft({
-                  ...draft, data, policy: data.kind === draft.data.kind ? draft.policy : { ...draft.policy, operation: null },
-                })} />
+                {draft.totpBatch ? (
+                  <TotpBatchPreview
+                    batch={draft.totpBatch}
+                    existingNames={new Set((items ?? []).map(it => it.name.toUpperCase()))}
+                    onChange={totpBatch => setDraft({ ...draft, totpBatch })}
+                    onCancelBatch={() => setDraft({ ...draft, totpBatch: null })}
+                  />
+                ) : (
+                  <KindFields
+                    form={draft.data}
+                    nameLocked={draft.editing}
+                    existingNames={(items ?? []).map(it => it.name)}
+                    onTotpBatch={totpBatch => setDraft({ ...draft, totpBatch })}
+                    setForm={data => setDraft({
+                      ...draft, data, policy: data.kind === draft.data.kind ? draft.policy : { ...draft.policy, operation: null },
+                    })}
+                  />
+                )}
                 <p>{t("addHint")}</p>
               </section>
-              <PolicyFields policy={draft.policy} hasLock={lock.enabled} apiKey={draft.data.kind === "secret"}
+              <PolicyFields policy={draft.policy} hasLock={lock.enabled} kind={draft.totpBatch ? "totp" : draft.data.kind}
                 change={policy => setDraft({ ...draft, policy })} />
             </div>
           </form>
@@ -918,6 +1017,7 @@ function EnvCatalogPage() {
           <Catalog key={catalogVisit} items={items} events={events} filters={filters} filter={filter} selected={selected} select={select}
             add={add} edit={edit} remove={setDeleteConfirmItem} report={report}
             reveal={async name => (await rpc.call("env_get_value", { name })).reveal}
+            totpCode={name => rpc.call("env_totp_code", { name })}
             journal={name => navigate("journal", name)} />
         ) : section === "security" ? (
           <Security items={items} edit={edit} lock={lock} openLock={() => setLockSettingsOpen(true)} />
@@ -1031,6 +1131,12 @@ function EnvCatalogRequestInteraction({
             fingerprint?: string;
             root?: string;
             url?: string;
+            secret?: string;
+            issuer?: string;
+            account?: string;
+            algorithm?: "SHA1" | "SHA256" | "SHA512";
+            digits?: number;
+            period?: number;
           },
           service: form.service || null,
           description: form.description || null,

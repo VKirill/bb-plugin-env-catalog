@@ -163,6 +163,39 @@
 .ec-flow { align-items: center; justify-content: space-between; margin: 22px 0 10px; }
 .ec-flow strong { display: flex; align-items: center; gap: 7px; }
 
+.ec-totp-card {
+  display: grid; gap: 12px; padding: 16px 18px; border-radius: 14px;
+  background: var(--ec-bg); border: 1px solid var(--ec-edge); margin-bottom: 18px;
+}
+.ec-totp-head { display: flex; align-items: center; justify-content: space-between; font-size: 13px; color: var(--ec-muted); }
+.ec-totp-timer { display: inline-flex; align-items: center; gap: 5px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.ec-totp-timer svg { width: 15px; height: 15px; }
+.ec-totp-code {
+  font-family: var(--font-mono, ui-monospace, monospace); font-size: 28px; font-weight: 720;
+  letter-spacing: .08em; font-variant-numeric: tabular-nums; color: var(--ec-ink);
+}
+.ec-totp-bar { height: 5px; border-radius: 999px; background: var(--ec-edge); overflow: hidden; }
+.ec-totp-bar span { display: block; height: 100%; border-radius: inherit; background: var(--ec-brand); transition: width .25s linear; }
+.ec-totp-bar span.ec-warning { background: var(--ec-warn); }
+.ec-totp-meta { margin-top: 0; }
+.ec-qr-drop {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  padding: 14px 16px; border-radius: 12px;
+  background: color-mix(in srgb, var(--ec-tint) 48%, var(--ec-card));
+  border: 1px dashed color-mix(in srgb, var(--ec-brand) 60%, var(--ec-card));
+}
+.ec-qr-drop-copy { min-width: 0; flex: 1 1 180px; }
+.ec-qr-drop-copy strong { display: block; font-size: 14px; color: var(--ec-ink); }
+.ec-totp-advanced { border: 1px solid var(--ec-edge); border-radius: 10px; padding: 10px 12px; }
+.ec-totp-advanced summary { cursor: pointer; font-size: 13px; font-weight: 550; color: var(--ec-muted); }
+.ec-totp-batch { display: grid; gap: 14px; padding: 20px 0 12px; }
+.ec-totp-batch-list { display: grid; gap: 10px; max-height: 360px; overflow: auto; }
+.ec-totp-batch-row {
+  display: flex; align-items: flex-start; gap: 12px; padding: 10px 12px;
+  border-radius: 10px; border: 1px solid var(--ec-edge); background: var(--ec-bg);
+}
+.ec-totp-batch-row input[type=checkbox] { margin-top: 10px; }
+
 .ec-security { grid-template-columns: minmax(0, 1.45fr) minmax(360px, 1fr); }
 .ec-meter { display: flex; gap: 5px; margin: 30px 0 16px; }
 .ec-meter span { height: 14px; border-radius: 4px; background: currentColor; }

@@ -21,7 +21,9 @@ import {
   maskAccess,
   packStoredValue,
   parseKind,
+  publicAccessView,
   revealText,
+  totpAccessSchema,
   unpackStoredValue,
   type CredentialKind,
 } from "./kinds.js";
@@ -31,6 +33,7 @@ import { header, lockRequired, marker, ordinary, policySchema, restricted, split
 import { loadOrCreateMasterKey, registerBroker } from "./src/modules/catalog/index.js";
 import { parseImport } from "./src/modules/transfer/models/import.js";
 import { checkRequestSubmission } from "./src/modules/requests/index.js";
+import { parseTotpInput, registerTotp, suggestTotpName, type TotpLookupResult } from "./src/modules/totp/index.js";
 
 export interface EnvRecord {
   policy: Policy;
@@ -131,6 +134,46 @@ export const rpcContract = defineRpcContract({
     output: z.object({
       success: z.boolean(),
       name: z.string(),
+    }),
+  },
+  env_totp_code: {
+    input: z.object({
+      unlockToken,
+      name: z.string().trim().min(1),
+    }),
+    output: z.object({
+      name: z.string(),
+      code: z.string(),
+      remainingSeconds: z.number(),
+      period: z.number(),
+      digits: z.number(),
+      expiresAtMs: z.number(),
+      issuer: z.string().nullable(),
+      account: z.string().nullable(),
+      service: z.string().nullable(),
+    }),
+  },
+  env_save_totp_batch: {
+    input: z.object({
+      unlockToken,
+      entries: z
+        .array(
+          z.object({
+            name: z.string().trim().min(1),
+            access: totpAccessSchema,
+            service: z.string().nullable().optional(),
+            description: z.string().nullable().optional(),
+            tags: z.array(z.string()).nullable().optional(),
+          }),
+        )
+        .min(1)
+        .max(200),
+      policy: policySchema.optional(),
+      overwrite: z.boolean().default(false),
+    }),
+    output: z.object({
+      saved: z.array(z.string()),
+      skipped: z.array(z.string()),
     }),
   },
   env_delete: {
@@ -473,9 +516,19 @@ export default async function plugin(bb: BbPluginApi) {
     if (policy.mode !== "ordinary" && (!uiLock.status(null).enabled || (!owner && policy.operation !== null))) {
       throw new Error(restricted);
     }
-    if (kind !== "secret" && policy.operation) throw new Error(restricted);
+    if (policy.operation) {
+      if (kind === "secret" && policy.operation === "totp.code") throw new Error(restricted);
+      if (kind === "totp" && policy.operation !== "totp.code") throw new Error(restricted);
+      if (kind !== "secret" && kind !== "totp") throw new Error(restricted);
+    }
     const encrypted = encrypt(packed, policy, cleanName);
     const tagsJson = params.tags ? JSON.stringify(params.tags) : null;
+    const totpIssuer =
+      kind === "totp" && params.access && typeof params.access === "object" && "issuer" in params.access
+        ? typeof (params.access as { issuer?: unknown }).issuer === "string"
+          ? (params.access as { issuer: string }).issuer.trim() || undefined
+          : undefined
+        : undefined;
 
     const existing = db
       .prepare<[string], { created_at: string }>(
@@ -495,7 +548,7 @@ export default async function plugin(bb: BbPluginApi) {
       cleanName,
       encrypted,
       params.description?.trim() || null,
-      params.service?.trim() || inferService(cleanName, kind) || null,
+      params.service?.trim() || totpIssuer || inferService(cleanName, kind) || null,
       tagsJson,
       kind,
       createdAt,
@@ -652,6 +705,30 @@ export default async function plugin(bb: BbPluginApi) {
     lockChanged();
   });
 
+  async function readForTotp(name: string, permits: (policy: Policy) => boolean): Promise<TotpLookupResult> {
+    const stmt = db.prepare<[string], DbRow>(`SELECT * FROM env_variables WHERE name = ?`);
+    const row = stmt.get(name.trim());
+    if (!row) return { status: "missing" };
+    const { policy } = splitEnvelope(row.encrypted_value);
+    if (!permits(policy)) return { status: "denied", name: row.name };
+    const stored = decrypt(row.encrypted_value, row.name);
+    const unpacked = unpackStoredValue(parseKind(row.kind), stored);
+    return {
+      status: "ok",
+      name: row.name,
+      kind: unpacked.kind,
+      value: unpacked.value,
+      access: unpacked.access,
+      service: row.service ?? undefined,
+      description: row.description ?? undefined,
+    };
+  }
+
+  const issueTotpCode = registerTotp(bb, {
+    readForTotp,
+    audit: (entry, caller) => recordAccess(entry, caller),
+  });
+
   // Register RPC Handlers for Frontend UI
   const handlers: ExperimentalPluginRpcHandlersWithContext<typeof rpcContract> = {
     env_list: async ({ unlockToken, query, kind }, context) => {
@@ -682,6 +759,62 @@ export default async function plugin(bb: BbPluginApi) {
       if (params.policy && params.policy.mode !== "ordinary" && !owner) throw new Error(restricted);
       await saveVariable(params, owner);
       return { success: true, name: params.name.trim() };
+    },
+    env_totp_code: async ({ unlockToken, name }, context) => {
+      gate(unlockToken, context);
+      const via = ownerSession(unlockToken, context) ? "owner" : "cli";
+      const res = await issueTotpCode({ name }, via, {});
+      if (!res.ok) throw new Error(res.message);
+      return {
+        name: res.name,
+        code: res.code,
+        remainingSeconds: res.remainingSeconds,
+        period: res.period,
+        digits: res.digits,
+        expiresAtMs: res.expiresAtMs,
+        issuer: res.issuer,
+        account: res.account,
+        service: res.service,
+      };
+    },
+    env_save_totp_batch: async ({ unlockToken, entries, policy, overwrite }, context) => {
+      gate(unlockToken, context);
+      const owner = ownerSession(unlockToken, context);
+      const resolvedPolicy = policySchema.parse(policy ?? (owner ? vault : ordinary));
+      if (resolvedPolicy.mode !== "ordinary" && !owner) throw new Error(restricted);
+      const exists = db.prepare("SELECT 1 FROM env_variables WHERE name = ?");
+      const saved: string[] = [];
+      const skipped: string[] = [];
+      db.transaction(() => {
+        for (const entry of entries) {
+          const cleanName = entry.name.trim();
+          if (!overwrite && exists.get(cleanName)) {
+            skipped.push(cleanName);
+            continue;
+          }
+          if (!owner && isProtected(cleanName)) {
+            skipped.push(cleanName);
+            continue;
+          }
+          writeVariableRow(
+            {
+              name: cleanName,
+              kind: "totp",
+              access: entry.access,
+              policy: resolvedPolicy,
+              service: entry.service ?? entry.access.issuer ?? null,
+              description: entry.description ?? null,
+              tags: entry.tags ?? null,
+            },
+            owner,
+          );
+          saved.push(cleanName);
+        }
+      })();
+      if (saved.length > 0) {
+        bb.realtime.publish(ENV_CATALOG_CHANGED, { action: "import", count: saved.length });
+      }
+      return { saved, skipped };
     },
     env_delete: async ({ unlockToken, name }, context) => {
       gate(unlockToken, context);
@@ -766,6 +899,22 @@ export default async function plugin(bb: BbPluginApi) {
           message: `Variable '${name}' is not found in Env Catalog. Call 'env_list' to see available keys.`,
         });
       }
+      if (item.kind === "totp") {
+        recordAccess(
+          { name: item.name, outcome: "denied", via: "tool", purpose: purpose ?? "totp raw secret blocked" },
+          { threadId: ctx?.threadId || process.env.BB_THREAD_ID, projectId: ctx?.projectId },
+        );
+        return JSON.stringify({
+          found: true,
+          name: item.name,
+          kind: item.kind,
+          secretOmitted: true,
+          access: publicAccessView(item.access),
+          description: item.description,
+          service: item.service,
+          message: "TOTP secrets are never returned to agents. Call 'env_totp' to get the current one-time code.",
+        });
+      }
       recordAccess(
         { name: item.name, outcome: "issued", via: "tool", purpose },
         { threadId: ctx?.threadId || process.env.BB_THREAD_ID, projectId: ctx?.projectId },
@@ -790,7 +939,7 @@ export default async function plugin(bb: BbPluginApi) {
       query: z.string().optional().describe("Optional filter by name, service, kind, or description"),
       kind: credentialKindSchema
         .optional()
-        .describe("Optional type filter: secret, ftp, ssh, or login"),
+        .describe("Optional type filter: secret, ftp, ssh, login, or totp"),
     }),
     presentation: {
       label: {
@@ -819,12 +968,12 @@ export default async function plugin(bb: BbPluginApi) {
   bb.agents.registerTool({
     name: "env_set",
     description:
-      "Store or update a credential in Env Catalog: API key (kind=secret), FTP/FTPS/SFTP, SSH host+private key, or a site login. Available to every enrolled machine.",
+      "Store or update a credential in Env Catalog: API key (kind=secret), FTP/FTPS/SFTP, SSH host+private key, site login, or 2FA/TOTP authenticator entry. Available to every enrolled machine.",
     parameters: z.object({
-      name: z.string().describe("Stable name (e.g. OPENAI_API_KEY, OVH_SSH, FTP_OHMYSEO)"),
+      name: z.string().describe("Stable name (e.g. OPENAI_API_KEY, OVH_SSH, FTP_OHMYSEO, TOTP_GITHUB)"),
       kind: credentialKindSchema
         .optional()
-        .describe("secret (default), ftp, ssh, or login"),
+        .describe("secret (default), ftp, ssh, login, or totp"),
       value: z
         .string()
         .optional()
@@ -842,6 +991,13 @@ export default async function plugin(bb: BbPluginApi) {
       fingerprint: z.string().optional().describe("Optional SHA-256 host key fingerprint"),
       root: z.string().optional().describe("FTP remote root path"),
       url: z.string().optional().describe("Login panel URL"),
+      uri: z.string().optional().describe("TOTP kind: otpauth://totp/... URL"),
+      secret: z.string().optional().describe("TOTP kind: Base32 secret key (alternative to uri)"),
+      issuer: z.string().optional().describe("TOTP kind: service / issuer label"),
+      account: z.string().optional().describe("TOTP kind: account email or username"),
+      algorithm: z.enum(["SHA1", "SHA256", "SHA512"]).optional().describe("TOTP kind: HMAC algorithm (default SHA1)"),
+      digits: z.number().optional().describe("TOTP kind: 6 (default) or 8"),
+      period: z.number().optional().describe("TOTP kind: window in seconds (default 30)"),
     }),
     presentation: {
       label: {
@@ -867,6 +1023,13 @@ export default async function plugin(bb: BbPluginApi) {
         fingerprint,
         root,
         url,
+        uri,
+        secret,
+        issuer,
+        account,
+        algorithm,
+        digits,
+        period,
       },
       ctx,
     ) {
@@ -885,6 +1048,13 @@ export default async function plugin(bb: BbPluginApi) {
               fingerprint,
               root,
               url,
+              uri,
+              secret,
+              issuer,
+              account,
+              algorithm,
+              digits,
+              period,
             });
       await saveVariable({
         name,
@@ -1059,9 +1229,12 @@ export default async function plugin(bb: BbPluginApi) {
       /^Secret value cannot exceed \d+ bytes$/,
       /^Credential cannot exceed \d+ bytes$/,
       /^Login needs a URL or host$/,
+      /^TOTP secret /,
+      /^HOTP /,
+      /^Only otpauth:\/\/totp\//,
     ];
     if (known.some((re) => re.test(message))) return message;
-    const invalidFields = /^(Invalid (?:FTP|SSH|login) fields)/.exec(message);
+    const invalidFields = /^(Invalid (?:FTP|SSH|login|TOTP) fields)/.exec(message);
     if (invalidFields) return invalidFields[1];
     const code = (err as { code?: unknown } | null)?.code;
     if (typeof code === "string" && /^[A-Z0-9_]{1,64}$/.test(code)) return `storage error ${code}`;
@@ -1203,7 +1376,7 @@ export default async function plugin(bb: BbPluginApi) {
         .describe("Short description of what the key is"),
       kind: credentialKindSchema
         .optional()
-        .describe("secret (default), ftp, ssh, or login — selects the form fields shown to the user"),
+        .describe("secret (default), ftp, ssh, login, or totp — selects the form fields shown to the user"),
       service: z
         .string()
         .optional()
@@ -1279,7 +1452,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   // Dynamic Instructions for Agents
   bb.agents.contributeInstructions(() => {
-    return "Env Catalog: env_list shows names and policy. For restricted credentials use env_http with credential and the exact approved action; only tavily.search accepts query. A null operation on a restricted entry means owner-only. Never ask to bypass restrictions. env_get and CLI get expose ordinary values: avoid printing them, returning them to the model or writing them to files. Use env_request for missing credentials, never ask for keys in chat. Use env_set only for ordinary entries. Access is journalled.";
+    return "Env Catalog: env_list shows names and policy. For 2FA/TOTP codes use env_totp (or bb env-catalog totp <NAME> --wait-if-lt 6 --raw in shell scripts) — TOTP secrets are never exposed to agents; never print 2FA codes in chat. For restricted API keys use env_http with credential and the exact approved action; only tavily.search accepts query. A null operation on a restricted entry means owner-only. Never ask to bypass restrictions. env_get and CLI get expose ordinary values: avoid printing them, returning them to the model or writing them to files. Use env_request for missing credentials (including kind='totp'), never ask for keys in chat. Use env_set only for ordinary entries. Access is journalled.";
   });
 
   // CLI Command Registration
@@ -1287,14 +1460,17 @@ export default async function plugin(bb: BbPluginApi) {
     "Env Catalog CLI",
     "",
     "Usage:",
-    "  bb env-catalog list [--query <text>] [--kind secret|ftp|ssh|login] [--json]",
+    "  bb env-catalog list [--query <text>] [--kind secret|ftp|ssh|login|totp] [--json]",
     "  bb env-catalog get <NAME> [--raw] [--purpose <text>]",
+    "  bb env-catalog totp <NAME> [--wait-if-lt <sec>] [--raw] [--json] [--purpose <text>]",
+    "  bb env-catalog import-totp <otpauth://...|otpauth-migration://...> [--name <NAME>] [--overwrite] [--json]",
     "  bb env-catalog run <NAME> <ACTION> [QUERY]",
     "  bb env-catalog set <NAME> <VALUE> [--desc <text>] [--service <text>]",
     "  bb env-catalog set <NAME> --kind ftp --host <h> --user <u> --password <p> [--protocol ftp|ftps|sftp] [--port <n>] [--root <path>] [--fingerprint <hex>]",
     "  bb env-catalog set <NAME> --kind ssh --host <h> --user <u> --private-key <pem> [--port 22] [--passphrase <p>] [--fingerprint <hex>]",
     "  bb env-catalog set <NAME> --kind login --user <u> --password <p> [--url <url>] [--host <h>]",
-    "  bb env-catalog request <NAME...> [--kind secret|ftp|ssh|login] [--purpose <text>] [--describe <NAME> <text>] [--service <text>]",
+    "  bb env-catalog set <NAME> --kind totp (--uri <otpauth://...> | --secret <base32>) [--issuer <name>] [--account <acc>] [--algorithm SHA1|SHA256|SHA512] [--digits 6|8] [--period 30]",
+    "  bb env-catalog request <NAME...> [--kind secret|ftp|ssh|login|totp] [--purpose <text>] [--describe <NAME> <text>] [--service <text>]",
     "  bb env-catalog delete <NAME>",
     "  bb env-catalog export [--format env|json]",
     "  bb env-catalog lock status|reset",
@@ -1370,12 +1546,22 @@ export default async function plugin(bb: BbPluginApi) {
       {
         name: "list",
         summary: "List stored environment variables",
-        usage: "bb env-catalog list [--query <text>] [--kind secret|ftp|ssh|login] [--json]",
+        usage: "bb env-catalog list [--query <text>] [--kind secret|ftp|ssh|login|totp] [--json]",
       },
       {
         name: "get",
         summary: "Read an ordinary entry (recorded in the journal)",
         usage: "bb env-catalog get <NAME> [--raw] [--purpose <text>]",
+      },
+      {
+        name: "totp",
+        summary: "Generate a current 2FA (TOTP) code without exposing the secret key",
+        usage: "bb env-catalog totp <NAME> [--wait-if-lt <sec>] [--raw] [--json] [--purpose <text>]",
+      },
+      {
+        name: "import-totp",
+        summary: "Import 2FA accounts from an otpauth:// or Google Authenticator migration URI",
+        usage: "bb env-catalog import-totp <URI> [--name <NAME>] [--overwrite] [--json]",
       },
       {
         name: "run",
@@ -1386,13 +1572,13 @@ export default async function plugin(bb: BbPluginApi) {
         name: "set",
         summary: "Store or update a secret",
         usage:
-          "bb env-catalog set <NAME> <VALUE> | --kind ftp|ssh|login --host … --user …",
+          "bb env-catalog set <NAME> <VALUE> | --kind ftp|ssh|login|totp …",
       },
       {
         name: "request",
         summary: "Securely request secrets from user via masked form in thread",
         usage:
-          "bb env-catalog request <NAME...> [--kind secret|ftp|ssh|login] [--purpose <text>]",
+          "bb env-catalog request <NAME...> [--kind secret|ftp|ssh|login|totp] [--purpose <text>]",
       },
       {
         name: "delete",
@@ -1471,6 +1657,117 @@ export default async function plugin(bb: BbPluginApi) {
           return result.ok ? reply(result.data, JSON.stringify(result.data)) : error(result.error);
         }
 
+        case "totp": {
+          const name = args[0];
+          if (!name) return error("2FA entry name required: bb env-catalog totp <NAME> [--wait-if-lt <sec>] [--raw] [--json]");
+          const take = (flag: string) => {
+            const idx = args.indexOf(flag);
+            return idx !== -1 && args[idx + 1] ? args[idx + 1] : undefined;
+          };
+          const waitRaw = take("--wait-if-lt");
+          const waitIfLessThan = waitRaw !== undefined ? Number(waitRaw) : 0;
+          if (Number.isNaN(waitIfLessThan) || waitIfLessThan < 0) {
+            return error("--wait-if-lt must be a non-negative number of seconds.");
+          }
+          const purpose = take("--purpose") ?? null;
+          const res = await issueTotpCode({ name, waitIfLessThan, purpose }, "cli", { ...who, signal: ctx.signal });
+          if (!res.ok) return error(res.message);
+          if (raw) {
+            return { exitCode: 0, stdout: res.code };
+          }
+          return reply(
+            {
+              name: res.name,
+              code: res.code,
+              remainingSeconds: res.remainingSeconds,
+              period: res.period,
+              digits: res.digits,
+              issuer: res.issuer,
+              account: res.account,
+              service: res.service,
+            },
+            `${res.code} (${res.remainingSeconds}s left, ${res.name})`,
+          );
+        }
+
+        case "import-totp": {
+          const uri = args[0]?.startsWith("--") ? undefined : args[0];
+          if (!uri) {
+            return error("URI required: bb env-catalog import-totp <otpauth://... | otpauth-migration://...> [--name <NAME>] [--overwrite]");
+          }
+          const take = (flag: string) => {
+            const idx = args.indexOf(flag);
+            return idx !== -1 && args[idx + 1] ? args[idx + 1] : undefined;
+          };
+          const customName = take("--name");
+          const overwrite = args.includes("--overwrite");
+          let parsed: ReturnType<typeof parseTotpInput>;
+          try {
+            parsed = parseTotpInput(uri);
+          } catch (err) {
+            return error(err instanceof Error ? err.message : String(err));
+          }
+          const existingNames = new Set(
+            db.prepare<[], { name: string }>("SELECT name FROM env_variables").all().map((r) => r.name.toUpperCase()),
+          );
+          const taken = new Set<string>(overwrite ? [] : existingNames);
+          const saved: Array<{ name: string; service: string | null; issuer: string | null; account: string | null }> = [];
+          const skipped: string[] = [];
+          try {
+            db.transaction(() => {
+              for (const acc of parsed.accounts) {
+                const name =
+                  customName && parsed.accounts.length === 1
+                    ? customName.trim()
+                    : suggestTotpName(acc.issuer, acc.account, taken);
+                taken.add(name.toUpperCase());
+                if (!overwrite && existingNames.has(name.toUpperCase())) {
+                  skipped.push(name);
+                  continue;
+                }
+                if (isProtected(name)) {
+                  skipped.push(name);
+                  continue;
+                }
+                const service = acc.issuer || null;
+                const desc = [acc.issuer, acc.account].filter(Boolean).join(" / ") || null;
+                writeVariableRow({
+                  name,
+                  kind: "totp",
+                  access: {
+                    secret: acc.secret,
+                    issuer: acc.issuer || undefined,
+                    account: acc.account || undefined,
+                    algorithm: acc.algorithm,
+                    digits: acc.digits,
+                    period: acc.period,
+                  },
+                  service,
+                  description: desc,
+                });
+                saved.push({ name, service, issuer: acc.issuer || null, account: acc.account || null });
+              }
+            })();
+          } catch (err) {
+            return error(err instanceof Error ? err.message : String(err));
+          }
+          if (saved.length > 0) {
+            bb.realtime.publish(ENV_CATALOG_CHANGED, { action: "import", count: saved.length });
+            for (const item of saved) {
+              recordAccess({ name: item.name, outcome: "saved", via: "cli" }, who);
+            }
+          }
+          const lines = saved.map(
+            (s) => `${s.name}${s.service ? ` [${s.service}]` : ""}${s.account ? ` (${s.account})` : ""}`,
+          );
+          return reply(
+            { imported: saved.length, skipped: skipped.length, skippedHotp: parsed.skippedHotp, accounts: saved },
+            saved.length > 0
+              ? `Imported ${saved.length} 2FA account${saved.length === 1 ? "" : "s"}:\n${lines.join("\n")}`
+              : "No 2FA accounts imported.",
+          );
+        }
+
         case "get": {
           const name = args[0];
           if (!name) return error("Variable name required: bb env-catalog get <NAME>");
@@ -1480,6 +1777,10 @@ export default async function plugin(bb: BbPluginApi) {
           }
           const item = await getVariable(name);
           if (!item) return error(`Variable '${name}' not found.`);
+          if (item.kind === "totp") {
+            recordAccess({ name: item.name, outcome: "denied", via: "cli", purpose: "totp raw secret blocked" }, who);
+            return error(`TOTP secrets are not printed by 'get'. Run 'bb env-catalog totp ${item.name}' to get the current code.`);
+          }
           const pIdx = args.indexOf("--purpose");
           recordAccess(
             { name: item.name, outcome: "issued", via: "cli", purpose: pIdx !== -1 ? (args[pIdx + 1] ?? null) : null },
@@ -1525,6 +1826,13 @@ export default async function plugin(bb: BbPluginApi) {
                 fingerprint: take("--fingerprint"),
                 root: take("--root"),
                 url: take("--url"),
+                uri: take("--uri"),
+                secret: take("--secret"),
+                issuer: take("--issuer"),
+                account: take("--account"),
+                algorithm: take("--algorithm"),
+                digits: take("--digits") ? Number(take("--digits")) : undefined,
+                period: take("--period") ? Number(take("--period")) : undefined,
               });
               await saveVariable({ name, kind, access, description, service });
             } catch (err) {

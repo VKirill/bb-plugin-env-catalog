@@ -5,7 +5,10 @@ import type { EnvSummary } from "@/server";
 import type { Mode, Operation } from "../models/policy.js";
 
 export const services: Record<Operation, string> = {
-  "tavily.search": "Tavily", "github.profile": "GitHub", "openai.models": "OpenAI",
+  "tavily.search": "Tavily",
+  "github.profile": "GitHub",
+  "openai.models": "OpenAI",
+  "totp.code": "Env Catalog",
 };
 export const sections = { catalog: "GridView", journal: "Clock", security: "SecurityCheck", transfer: "ArrowUpDown" };
 export type Section = keyof typeof sections;
@@ -24,7 +27,7 @@ export function ModeBadge({ mode }: { mode: Mode }) {
 }
 
 export function KindIcon({ item }: { item: EnvSummary }) {
-  const name = item.kind === "ssh" ? "Terminal" : item.kind === "ftp" ? "Folder" : item.kind === "login" ? "Mail"
+  const name = item.kind === "totp" ? "Smartphone" : item.kind === "ssh" ? "Terminal" : item.kind === "ftp" ? "Folder" : item.kind === "login" ? "Mail"
     : /github/i.test(item.service ?? "") ? "Github" : /tavily/i.test(item.service ?? "") ? "Search"
     : /openai/i.test(item.service ?? "") ? "Zap" : "Cloud";
   return <span className="ec-kind"><Icon name={name} /></span>;

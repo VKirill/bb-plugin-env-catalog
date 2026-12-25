@@ -47,6 +47,12 @@ const requestAccessSchema = z
     fingerprint: z.string().optional(),
     root: z.string().optional(),
     url: z.string().optional(),
+    secret: z.string().optional(),
+    issuer: z.string().optional(),
+    account: z.string().optional(),
+    algorithm: z.enum(["SHA1", "SHA256", "SHA512"]).optional(),
+    digits: z.number().optional(),
+    period: z.number().optional(),
   })
   .optional();
 

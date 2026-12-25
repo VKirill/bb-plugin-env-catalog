@@ -1,6 +1,16 @@
 import { z } from "zod";
+import { decodeBase32, normalizeBase32 } from "./src/modules/totp/models/base32.js";
+import {
+  formatOtpauthUri,
+  parseOtpauthUri,
+  TOTP_ALGORITHMS,
+  TOTP_DEFAULT_DIGITS,
+  TOTP_DEFAULT_PERIOD,
+  TOTP_MAX_PERIOD,
+  TOTP_MIN_PERIOD,
+} from "./src/modules/totp/models/otpauth.js";
 
-export const CREDENTIAL_KINDS = ["secret", "ftp", "ssh", "login"] as const;
+export const CREDENTIAL_KINDS = ["secret", "ftp", "ssh", "login", "totp"] as const;
 export type CredentialKind = (typeof CREDENTIAL_KINDS)[number];
 
 export const credentialKindSchema = z.enum(CREDENTIAL_KINDS);
@@ -36,10 +46,45 @@ export const loginAccessSchema = z.object({
   password: z.string().min(1).max(4096),
 });
 
+export const totpAccessSchema = z.object({
+  secret: z
+    .string()
+    .trim()
+    .min(1, "TOTP secret cannot be empty")
+    .max(2048)
+    .refine(
+      (val) => {
+        try {
+          decodeBase32(val);
+          return true;
+        } catch {
+          return false;
+        }
+      },
+      { message: "TOTP secret must be valid Base32 (A-Z, 2-7)" },
+    )
+    .transform((val) => normalizeBase32(val)),
+  issuer: z.string().trim().max(200).optional(),
+  account: z.string().trim().max(200).optional(),
+  algorithm: z.enum(TOTP_ALGORITHMS).default("SHA1"),
+  digits: z.coerce
+    .number()
+    .int()
+    .refine((n): n is 6 | 8 => n === 6 || n === 8, { message: "Digits must be 6 or 8" })
+    .default(TOTP_DEFAULT_DIGITS),
+  period: z.coerce
+    .number()
+    .int()
+    .min(TOTP_MIN_PERIOD)
+    .max(TOTP_MAX_PERIOD)
+    .default(TOTP_DEFAULT_PERIOD),
+});
+
 export type FtpAccess = z.infer<typeof ftpAccessSchema>;
 export type SshAccess = z.infer<typeof sshAccessSchema>;
 export type LoginAccess = z.infer<typeof loginAccessSchema>;
-export type AccessPayload = FtpAccess | SshAccess | LoginAccess;
+export type TotpAccess = z.infer<typeof totpAccessSchema>;
+export type AccessPayload = FtpAccess | SshAccess | LoginAccess | TotpAccess;
 
 const packedSchema = z.object({
   v: z.literal(1),
@@ -90,6 +135,13 @@ export function parseAccess(kind: Exclude<CredentialKind, "secret">, access: unk
     const parsed = sshAccessSchema.safeParse(access);
     if (!parsed.success) {
       throw new Error(`Invalid SSH fields: ${parsed.error.issues[0]?.message ?? "check host, user, private key"}`);
+    }
+    return parsed.data;
+  }
+  if (kind === "totp") {
+    const parsed = totpAccessSchema.safeParse(access);
+    if (!parsed.success) {
+      throw new Error(`Invalid TOTP fields: ${parsed.error.issues[0]?.message ?? "check Base32 secret"}`);
     }
     return parsed.data;
   }
@@ -165,6 +217,12 @@ export function maskAccess(kind: CredentialKind, decrypted: string): string {
     const target = a.url || a.host || "";
     return `${a.username}@${target}`;
   }
+  if (unpacked.kind === "totp" && unpacked.access && "secret" in unpacked.access) {
+    const a = unpacked.access;
+    if (a.issuer && a.account) return `${a.issuer} · ${a.account}`;
+    if (a.issuer || a.account) return a.issuer || a.account || "TOTP";
+    return `TOTP (${a.digits} digits / ${a.period}s)`;
+  }
   return "••••••••";
 }
 
@@ -179,6 +237,9 @@ export function revealText(kind: CredentialKind, decrypted: string): string {
   if (unpacked.kind === "secret") {
     return unpacked.value ?? "";
   }
+  if (unpacked.kind === "totp" && unpacked.access && "secret" in unpacked.access) {
+    return formatOtpauthUri(unpacked.access);
+  }
   return JSON.stringify(unpacked.access, null, 2);
 }
 
@@ -186,6 +247,9 @@ export function copyText(kind: CredentialKind, decrypted: string): string {
   const unpacked = unpackStoredValue(kind, decrypted);
   if (unpacked.kind === "secret") {
     return unpacked.value ?? "";
+  }
+  if (unpacked.kind === "totp" && unpacked.access && "secret" in unpacked.access) {
+    return formatOtpauthUri(unpacked.access);
   }
   if (unpacked.kind === "ssh" && unpacked.access && "privateKey" in unpacked.access) {
     return unpacked.access.privateKey;
@@ -216,6 +280,13 @@ export function publicAccessView(access: AccessPayload | null): Record<string, u
       hasPassword: Boolean(password),
     };
   }
+  if ("secret" in access) {
+    const { secret, ...rest } = access;
+    return {
+      ...rest,
+      hasSecret: Boolean(secret),
+    };
+  }
   return access;
 }
 
@@ -236,7 +307,36 @@ export function accessFromFlat(kind: Exclude<CredentialKind, "secret">, flat: {
   fingerprint?: string;
   root?: string;
   url?: string;
+  uri?: string;
+  secret?: string;
+  issuer?: string;
+  account?: string;
+  algorithm?: string;
+  digits?: number;
+  period?: number;
 }): AccessPayload {
+  if (kind === "totp") {
+    const rawUri = flat.uri?.trim() || (flat.secret?.trim().toLowerCase().startsWith("otpauth://") ? flat.secret.trim() : "");
+    if (rawUri) {
+      const parsed = parseOtpauthUri(rawUri);
+      return parseAccess("totp", {
+        secret: parsed.secret,
+        issuer: flat.issuer?.trim() || parsed.issuer || undefined,
+        account: flat.account?.trim() || parsed.account || undefined,
+        algorithm: flat.algorithm?.trim().toUpperCase() || parsed.algorithm,
+        digits: flat.digits ?? parsed.digits,
+        period: flat.period ?? parsed.period,
+      });
+    }
+    return parseAccess("totp", {
+      secret: flat.secret,
+      issuer: flat.issuer?.trim() || undefined,
+      account: flat.account?.trim() || undefined,
+      algorithm: flat.algorithm?.trim().toUpperCase() || "SHA1",
+      digits: flat.digits ?? TOTP_DEFAULT_DIGITS,
+      period: flat.period ?? TOTP_DEFAULT_PERIOD,
+    });
+  }
   if (kind === "ftp") {
     return parseAccess("ftp", {
       protocol: flat.protocol ?? "ftps",

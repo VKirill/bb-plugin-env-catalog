@@ -1,6 +1,6 @@
 ---
 name: env-catalog
-description: "Unified encrypted catalog of API keys, FTP/SFTP, SSH keys, and site logins. Use when you need credentials for an external service, server, or website, or to save a newly provided secret across sessions and machines."
+description: "Unified encrypted catalog of API keys, FTP/SFTP, SSH keys, site logins, and 2FA/TOTP codes. Use when you need credentials or a 6-digit 2FA code for an external service, server, or website, or to save a newly provided secret across sessions and machines."
 ---
 
 # Env Catalog
@@ -14,7 +14,7 @@ Encrypted storage on the BB server for API keys, FTP/FTPS/SFTP accounts, SSH pri
 1. **Before asking the user for any access** (API key, FTP, SSH, panel login):
    - `env_list` — names, kinds, hosts (values omitted).
    - Read `policy.mode` and `policy.operation`. For strict/protected entries call `env_http` with that exact operation. Null means owner-only for those modes. Use `env_get` only for ordinary credentials and keep its output out of model context.
-2. **If it is missing:** call `env_request` with `name` and `kind` (`secret` | `ftp` | `ssh` | `login`). Never ask the user to paste secrets into chat.
+2. **If it is missing:** call `env_request` with `name` and `kind` (`secret` | `ftp` | `ssh` | `login` | `totp`). Never ask the user to paste secrets into chat.
 3. **If they already pasted a credential in the thread** and asked you to keep it: save it with `env_set` (and do not repeat it in your reply). If they did not ask to keep it, use it for the task and tell them it is not saved.
 4. **File Gateway FTP** is only for browsing site files inside BB. Use Env Catalog when a script, `ssh`, deploy, or API call needs the credential.
 
@@ -28,8 +28,9 @@ Do not repeat decrypted secrets in the chat reply. Use them in tools and command
 | `ftp` | `access`: protocol (`ftp`/`ftps`/`sftp`), host, port, username, password, optional root and fingerprint |
 | `ssh` | `access`: host, port, username, privateKey, optional passphrase and fingerprint |
 | `login` | `access`: url and/or host, username, password |
+| `totp` | **Secret never returned to agents.** Call `env_totp` or `bb env-catalog totp <NAME>` to get only the current 6- or 8-digit code + countdown |
 
-Names stay env-style: `OPENAI_API_KEY`, `OVH_SSH`, `FTP_OHMYSEO`.
+Names stay env-style: `OPENAI_API_KEY`, `OVH_SSH`, `FTP_OHMYSEO`, `TOTP_GITHUB`.
 
 ## Agent Tools
 
@@ -38,6 +39,12 @@ Names stay env-style: `OPENAI_API_KEY`, `OVH_SSH`, `FTP_OHMYSEO`.
 { "query": "ovh", "kind": "ssh" }
 ```
 `kind` is optional. Result includes `name`, `kind`, `service`, `description`, `summary` (masked).
+
+### `env_totp` (2FA / TOTP one-time code)
+```json
+{ "name": "TOTP_ELAMA_GLOBAL", "waitIfLessThan": 6, "purpose": "sign in to eLama" }
+```
+Returns only the current 6- or 8-digit code and remaining seconds — **never exposes the underlying TOTP secret**. Set `waitIfLessThan` (e.g. `6`) before entering a code into a login form so it does not expire mid-submit. Never print 2FA codes in chat.
 
 ### `env_http`
 
@@ -100,11 +107,14 @@ Deletes an entry (recorded in the journal). Delete only what the owner asked you
 Only protected mode accepts `run`. Only ordinary mode allows raw reads and export. Never send raw output back to the model.
 
 ```bash
-bb env-catalog list [--kind ssh]
+bb env-catalog list [--kind ssh|totp]
+bb env-catalog totp TOTP_ELAMA_GLOBAL --wait-if-lt 6 --raw
+bb env-catalog import-totp "otpauth-migration://offline?data=..."
 bb env-catalog run TAVILY_API_KEY tavily.search "example"  # protected mode only
 bb env-catalog set OPENAI_API_KEY sk-proj-... --service OpenAI
 bb env-catalog set OVH_SSH --kind ssh --host 1.2.3.4 --user ubuntu --private-key "-----BEGIN…"
-bb env-catalog request OVH_SSH --kind ssh --purpose "Deploy"
+bb env-catalog set TOTP_GITHUB --kind totp --uri "otpauth://totp/..."
+bb env-catalog request TOTP_GITHUB --kind totp --purpose "2FA login"
 bb env-catalog export --format json      # ordinary entries only; only on explicit owner request
 bb env-catalog lock status                # reset is disabled while protected entries exist
 ```
